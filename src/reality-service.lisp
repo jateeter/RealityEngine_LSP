@@ -3092,6 +3092,16 @@ list differed by order alone."
                            (lambda (state) (klt-max-span (reality-state-klines state)))
                            (lambda (state v) (setf (klt-max-span (reality-state-klines state)) v))
                            :min 1)
+     ;; Phase 2, flow windows (SURFACE_SPEC "Flow windows"): new flow K-lines,
+     ;; and the quiet steps that close one; both apply at open.
+     (boolean-control "klineFlowCapture"
+                      (lambda (state) (klt-flow-capture (reality-state-klines state)))
+                      (lambda (state v) (setf (klt-flow-capture (reality-state-klines state)) v))
+                      nil)
+     (kline-number-control "klineQuietSteps" 3 1024
+                           (lambda (state) (klt-quiet-steps (reality-state-klines state)))
+                           (lambda (state v) (setf (klt-quiet-steps (reality-state-klines state)) v))
+                           :min 1)
      (kline-number-control "klineStoreMaxBytes" 2147483648 9007199254740991
                            (lambda (state) (klt-store-max-bytes (reality-state-klines state)))
                            (lambda (state v)

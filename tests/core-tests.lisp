@@ -1766,7 +1766,7 @@ print('locked', flush=True); time.sleep(60)"
             "engine controls not sorted by name: ~a" names)
     (assert (equal names '("arbitrationRetention" "arbitrationWindow" "clone.maxActive" "historyLimit"
                            "includeActiveRegions" "includeMachineResults" "includePerceptualSpace"
-                           "klineCapture" "klineFeedbackHops" "klineMaxSpan" "klineStoreMaxBytes"
+                           "klineCapture" "klineFeedbackHops" "klineFlowCapture" "klineMaxSpan" "klineQuietSteps" "klineStoreMaxBytes"
                            "machineJsonSummary" "phaseDetail" "transitionsInhibited"))
             () "engine controls differ from C++'s list: ~a" names)))
 
