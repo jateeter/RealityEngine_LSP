@@ -256,9 +256,35 @@ from a request body with no machine in scope."
 ;; the same machine corpus loads identically across all three runtimes.
 ;; Callers that need the hot-path STA gate (patient-safety hosts, replay
 ;; harnesses) pass `:strict-sta t` explicitly.
+(define-condition ces-not-disjoint (error)
+  ((machine :initarg :machine :reader ces-not-disjoint-machine)
+   (events :initarg :events :reader ces-not-disjoint-events))
+  (:report (lambda (c stream)
+             (format stream "~a: CESs are not disjoint: ~{~a~^, ~}"
+                     (ces-not-disjoint-machine c) (ces-not-disjoint-events c))))
+  (:documentation "A machine is interned only if its CESs are disjoint (SURFACE_SPEC
+\"CESs are disjoint\"): within one sequence an event id appears once, and every
+nextEventIds entry names an event of its own sequence."))
+
+(defun ces-disjoint-violations (root)
+  "The event ids that break disjointness, sorted and unique; nil when ROOT's CESs are disjoint."
+  (let ((bad nil))
+    (dolist (sj (jarray-list (or (jget root "sequences") (arr))))
+      (let ((own nil))
+        (dolist (vj (jarray-list (or (jget sj "events") (arr))))
+          (let ((id (jstring vj "id" "")))
+            (if (member id own :test #'string=) (pushnew id bad :test #'string=) (push id own))))
+        (dolist (vj (jarray-list (or (jget sj "events") (arr))))
+          (dolist (n (jarray-list (or (jget vj "nextEventIds") (arr))))
+            (unless (member n own :test #'string=) (pushnew n bad :test #'string=))))))
+    (sort bad #'octets<)))
+
 (defun machine-from-json (json &optional forced-id &key (strict-sta nil))
   (when strict-sta
     (assert-sta-for-life-safety json))
+  (let ((root (if (jobject-p (jget json "machine")) (jget json "machine") json)))
+    (let ((bad (ces-disjoint-violations root)))
+      (when bad (error 'ces-not-disjoint :machine (or (jstring root "name" nil) "unnamed") :events bad))))
   (let* ((root (if (jobject-p (jget json "machine")) (jget json "machine") json))
          ;; The declared form, copied before anything below writes into ROOT
          ;; (inputSequences goes into its metadata), without `id` (#603).
