@@ -156,7 +156,8 @@ rebuild, three times per launch, the first time a runner comes up with a cold
   machine's `declared` form, copied at load before the loader writes into the
   parsed tree. The controls `klineCapture` (default `false` until the PE half
   lands; owner, 2026-11-26), `klineFeedbackHops`, `klineMaxSpan` (default 256,
-  in [1, 65536], applied at open) and `klineStoreMaxBytes` are
+  in [1, 65536], applied at open), the phase 2 flow-window controls `klineFlowCapture`
+  (default `false`) and `klineQuietSteps` (default 3, in [1, 1024]), and `klineStoreMaxBytes` are
   on `/api/engine/config`, as on C++ and Scala; `RE_KLINE_CAPTURE=1` sets
   capture's initial value. Off leaves the store untouched; on closes what the
   checkpoint holds first (`kline-start-capture`). The routes are in
@@ -165,7 +166,8 @@ rebuild, three times per launch, the first time a runner comes up with a cold
   the interest histogram, a dwell run, a loop with re-entry into an initial event,
   an `entry` after capture starts mid-drive (`kline-set-baseline`, also called after
   a restore), `windowed` and its continuation, an RS1 -> RS2 chain with `fed-back`
-  and `feedback`, a self-feeding run, and CES disjointness. The loader signals
+  and `feedback`, a self-feeding run, CES disjointness, and flow windows (a `quiescent`
+  flow K-line with and without an episode, a `windowed` one and its continuation). The loader signals
   `ces-not-disjoint` for a machine whose CESs are not disjoint: boot skips it, and
   the POST routes answer 422.
 - The PE half (`src/isre.lisp`) records one `re-isre-composition/1` per

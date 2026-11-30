@@ -425,7 +425,9 @@
   (reason "departure") (rank 3) (continues "") (chain "") (fed-by nil) (max-span 256)
   (rest -1) (rest-in (make-hash-table)) (rest-out (make-hash-table))
   (hist-isre (make-hash-table)) (hist-osre (make-hash-table))
-  (claim nil) (join nil))
+  (claim nil) (join nil)
+  ;; phase 2: a flow K-line (SURFACE_SPEC "Flow windows", readings 14-21)
+  (kind "episode") (quiet-steps 3) (quiet 0) (episodes nil))
 
 ;; A chain of K-lines across machines (SURFACE_SPEC "K-lines span machines").
 (defstruct (kl-chain (:conc-name klc-))
@@ -445,6 +447,9 @@
   (longest-path 7) (fingerprint "") (last-step -1) (last-commit 0)
   (open nil) (sustain nil)
   (max-span 256)                             ; klineMaxSpan, applied at open
+  (flow-capture nil)                         ; klineFlowCapture: new flow K-lines open
+  (quiet-steps 3)                            ; klineQuietSteps
+  (rest (make-hash-table :test #'equal))     ; machine -> (step in out), the settled pair (reading 15)
   (carries nil)                              ; continuations and feedback K-lines for the next step
   (chains (make-hash-table :test #'equal))   ; root id -> kl-chain
   (member-of (make-hash-table :test #'equal)) ; K-line id -> chain root
@@ -456,7 +461,7 @@
 
 (defun klt-controls (tr)
   (list :capture (klt-capture tr) :feedback-hops (klt-feedback-hops tr) :store-max-bytes (klt-store-max-bytes tr)
-        :max-span (klt-max-span tr)))
+        :max-span (klt-max-span tr) :flow-capture (klt-flow-capture tr) :quiet-steps (klt-quiet-steps tr)))
 
 (defun kl-stamp (tr lamport step commit)
   (obj "instance" (klt-instance tr) "lamport" lamport "commit" commit "step" step))
@@ -917,9 +922,84 @@ flight opens an `entry` K-line (SURFACE_SPEC \"Windows\", openings)."
                                     (when departs (push touch touches)))))))))
                       (setf opened (append opened new-here))))))))))
       (setf (klt-sustain tr) (remove-if (lambda (s) (minusp (kls-through s))) (klt-sustain tr)))
+      ;; Flow windows (phase 2), per machine, after its sequences (readings 14-21).
+      (dolist (name (sort (alexandria:hash-table-keys by-name) #'octets<))
+        (let* ((m (gethash name by-name))
+               (composition (gethash name results)))
+          (when composition
+            (let* ((seq-results (transition-result-sequence-results (cdr composition)))
+                   (in-region (if (machine-mapping m) (mapping-input (machine-mapping m)) (make-region :offset 0 :length 0)))
+                   (out-region (if (machine-mapping m) (mapping-output (machine-mapping m)) (make-region :offset 0 :length 0)))
+                   (machine-matched nil)
+                   (final-matched nil)
+                   (at-rest t)
+                   (cur-in (kl-cells-in (kst-isre rec) in-region))
+                   (cur-out (kl-cells-in (kst-osre rec) out-region))
+                   (rest (or (gethash name (klt-rest tr)) (list -1 (make-hash-table) (make-hash-table))))
+                   (flow nil) (fresh nil))
+              (dolist (sid (sort (alexandria:hash-table-keys (machine-sequences m)) #'octets<))
+                (let ((sr (gethash sid seq-results))
+                      (events (sequence-vectors (gethash sid (machine-sequences m)))))
+                  (when sr
+                    (dolist (e (sort (copy-list (coerce (or (jget sr "matchedEvents") #()) 'list)) #'octets<))
+                      (let ((ev (gethash e events)))
+                        (when ev
+                          (push (list sid e ev) machine-matched)
+                          (unless (reality-event-next-ids ev) (setf final-matched t))))))))
+              (setf machine-matched (nreverse machine-matched))
+              (when final-matched (setf at-rest nil))
+              (dolist (a (gethash name (klt-current tr)))
+                (destructuring-bind (am as ae &rest _) a
+                  (declare (ignore am _))
+                  (let* ((sq (gethash as (machine-sequences m)))
+                         (ev (and sq (gethash ae (sequence-vectors sq)))))
+                    (when (and ev (not (reality-event-initial-p ev))) (setf at-rest nil)))))
+              (setf flow (find-if (lambda (k) (and (string= (klo-kind k) "flow") (string= (klo-machine k) name)
+                                                   (gethash k still-open)))
+                                  (klt-open tr)))
+              (flet ((flow-open (reason)
+                       (let ((k (new-open name m "" reason "")))
+                         (setf (klo-kind k) "flow" (klo-rank k) 0 (klo-quiet-steps k) (klt-quiet-steps tr)
+                               (klo-rest k) (first rest) (klo-rest-in k) (second rest) (klo-rest-out k) (third rest))
+                         (setf flow k fresh t)
+                         (setf opened (append opened (list k))))))
+                (unless flow
+                  (let ((c (find-if (lambda (c) (and (equal (getf c :kind) "flow") (string= (getf c :machine) name))) carries)))
+                    (when c
+                      (flow-open "continuation")
+                      (setf (klo-continues flow) (getf c :continues)))))
+                (when (and (null flow) (klt-flow-capture tr)
+                           (or (plusp (kl-deviation cur-in (second rest))) (plusp (kl-deviation cur-out (third rest)))
+                               (not at-rest)))
+                  (flow-open "departure")))
+              (when flow
+                (dolist (x machine-matched)
+                  (destructuring-bind (sid e ev) x
+                    (declare (ignore e))
+                    (let ((p (path-entry ev step)))
+                      (setf (jget p "sequence") sid)
+                      (setf (klo-path flow) (append (klo-path flow) (list p))))))
+                (let* ((prev (klt-record-for tr (1- step)))
+                       (quiet (and at-rest prev
+                                   (zerop (kl-deviation (kl-cells-in (kst-isre prev) in-region) cur-in))
+                                   (zerop (kl-deviation (kl-cells-in (kst-osre prev) out-region) cur-out))))
+                       (touch (list :open flow :new fresh :flow t :machine name :sequence "" :open-step (kl-open-step flow)
+                                    :rank 0 :activator "" :milestones 0)))
+                  (setf (klo-quiet flow) (if quiet (1+ (klo-quiet flow)) 0))
+                  (cond ((>= (klo-quiet flow) (klo-quiet-steps flow))
+                         (setf (getf touch :outcome) "quiescent")
+                         ;; The machine settled here (reading 15).
+                         (setf (gethash name (klt-rest tr)) (list step cur-in cur-out)))
+                        ((>= (1+ (- step (kl-open-step flow))) (klo-max-span flow))
+                         (setf (getf touch :outcome) "windowed")
+                         (let ((carry (list :kind "flow" :machine name :sequence "" :reason "continuation" :continues ""
+                                            :chain "" :held nil :fed-by nil)))
+                           (setf next-carries (append next-carries (list carry)) (getf touch :carry) carry))))
+                  (when (and (not fresh) (getf touch :outcome)) (remhash flow still-open))
+                  (push touch touches)))))))
       ;; Chains of the new K-lines (reading 11), against the chains before this step.
       (dolist (touch touches)
-        (when (and (getf touch :new) (not (getf touch :sustain-end)))
+        (when (and (getf touch :new) (not (getf touch :sustain-end)) (not (getf touch :flow)))
           (let ((k (getf touch :open)))
             (cond ((member (klo-reason k) '("departure" "entry") :test #'string=)
                    (setf (klo-fed-by k) (feeder-ids (klo-machine k))
@@ -937,19 +1017,34 @@ flight opens an `entry` K-line (SURFACE_SPEC \"Windows\", openings)."
       (setf touches (stable-sort (nreverse touches)
                                  (lambda (a b)
                                    (cond ((string/= (getf a :machine) (getf b :machine)) (octets< (getf a :machine) (getf b :machine)))
+                                         ;; A machine's flow K-line comes after its episodes (reading 20).
+                                         ((not (eq (and (getf a :flow) t) (and (getf b :flow) t))) (null (getf a :flow)))
                                          ((string/= (getf a :sequence) (getf b :sequence)) (octets< (getf a :sequence) (getf b :sequence)))
                                          ((/= (getf a :open-step) (getf b :open-step)) (< (getf a :open-step) (getf b :open-step)))
                                          ((/= (getf a :rank) (getf b :rank)) (< (getf a :rank) (getf b :rank)))
                                          (t (octets< (getf a :activator) (getf b :activator)))))))
-      (let ((lines nil))
+      (let ((lines nil) (ticked nil))
         (dolist (touch touches)
+          (push touch ticked)
           (if (getf touch :sustain-end)
               (push (obj "format" "re-kline-event/1" "kline" (getf touch :sustain-end) "event" "sustain-end"
                          "through" (getf touch :through)
                          "at" (kl-stamp tr (funcall (klt-tick tr)) step commit))
                     lines)
               (let ((k (getf touch :open)))
-                (when (getf touch :new)
+                (when (getf touch :flow)
+                  ;; A flow K-line: no chain, and its machine's episodes that opened
+                  ;; on this step, ticked already (readings 19 and 20).
+                  (when (getf touch :new)
+                    (let ((l (funcall (klt-tick tr))))
+                      (setf (jget (klo-open k) "lamport") l
+                            (klo-id k) (format nil "~a:~d" (klt-instance tr) l)
+                            (klo-chain k) (klo-id k))))
+                  (dolist (x (reverse ticked))
+                    (when (and (getf x :new) (not (getf x :flow)) (not (getf x :sustain-end))
+                               (string= (getf x :machine) (getf touch :machine)) (= (getf x :open-step) step))
+                      (setf (klo-episodes k) (append (klo-episodes k) (list (klo-id (getf x :open))))))))
+                (when (and (getf touch :new) (not (getf touch :flow)))
                   (let ((l (funcall (klt-tick tr))))
                     (setf (jget (klo-open k) "lamport") l
                           (klo-id k) (format nil "~a:~d" (klt-instance tr) l)))
@@ -1123,20 +1218,22 @@ flight opens an `entry` K-line (SURFACE_SPEC \"Windows\", openings)."
       (kl-fold-runs
        (obj "format" "re-kline/2"
            "id" (klo-id k)
-           "kind" "episode"
+           "kind" (klo-kind k)
            "corpus" (obj "algorithm" "sha256/resident-declared-v1" "fingerprint" (klt-fingerprint tr))
-           "focal" (obj "machine" (klo-machine k) "sequence" (klo-sequence k))
+           "focal" (obj "machine" (klo-machine k)
+                        "sequence" (if (string= (klo-kind k) "flow") +json-null+ (klo-sequence k)))
            "outcome" outcome
            "reason" reason
            "open" open
            "chain" (if (plusp (length (klo-chain k))) (klo-chain k) (klo-id k))
            "fedBy" (vectorize (klo-fed-by k))
            "continues" (if (plusp (length (klo-continues k))) (klo-continues k) +json-null+)
-           "episodes" #()
+           "episodes" (vectorize (klo-episodes k))
            "interest" (obj "rest" (if (minusp (klo-rest k)) +json-null+ (klo-rest k))
                            "isre" (kl-histogram-json (klo-hist-isre k))
                            "osre" (kl-histogram-json (klo-hist-osre k)))
-           "window" (obj "maxSpan" (klo-max-span k) "quietSteps" +json-null+)
+           "window" (obj "maxSpan" (klo-max-span k)
+                         "quietSteps" (if (string= (klo-kind k) "flow") (klo-quiet-steps k) +json-null+))
            "close" close
            "path" (vectorize (klo-path k))
            "difference" difference
@@ -1225,6 +1322,7 @@ step, `repeat` counting the further identical steps."
       (setf (klt-open tr) nil (klt-sustain tr) nil (klt-carries tr) nil)
       (clrhash (klt-chains tr))
       (clrhash (klt-member-of tr))
+      (clrhash (klt-rest tr))   ; every machine's rest is the zero pair again (reading 15)
       (kline-persist tr lines)
       (setf (klt-ring tr) nil (klt-last-step tr) -1 (klt-baseline-set tr) nil)
       (clrhash (klt-baseline tr))
@@ -1241,6 +1339,7 @@ step, `repeat` counting the further identical steps."
             (klt-sustain tr) (remove-if (lambda (s) (string= (kls-machine s) machine-name)) all-sustain))
       (setf (klt-carries tr) (remove-if (lambda (c) (string= (getf c :machine) machine-name)) (klt-carries tr)))
       (kline-drop-dead-chains tr)
+      (remhash machine-name (klt-rest tr))
       (remhash machine-name (klt-current tr))
       (kline-persist tr lines))))
 
@@ -1260,7 +1359,9 @@ step, `repeat` counting the further identical steps."
                               "chain" (if (plusp (length (klo-chain k))) (klo-chain k) (klo-id k))
                               "fedBy" (vectorize (klo-fed-by k)) "maxSpan" (klo-max-span k) "rest" (klo-rest k)
                               "restIn" (kl-cells-json (klo-rest-in k)) "restOut" (kl-cells-json (klo-rest-out k))
-                              "histIsre" (kl-histogram-json (klo-hist-isre k)) "histOsre" (kl-histogram-json (klo-hist-osre k))))
+                              "histIsre" (kl-histogram-json (klo-hist-isre k)) "histOsre" (kl-histogram-json (klo-hist-osre k))
+                              "kind" (klo-kind k) "quietSteps" (klo-quiet-steps k) "quiet" (klo-quiet k)
+                              "episodes" (vectorize (klo-episodes k))))
                        (klt-open tr)))
        "sustain" (vectorize
                   (mapcar (lambda (s) (obj "id" (kls-id s) "machine" (kls-machine s) "sequence" (kls-sequence s)
@@ -1301,7 +1402,10 @@ step, `repeat` counting the further identical steps."
                                          :chain (jstring o "chain" "") :fed-by (coerce (or (jget o "fedBy") #()) 'list)
                                          :max-span (truncate (jnumber o "maxSpan" 256)) :rest (truncate (jnumber o "rest" -1))
                                          :hist-isre (kl-histogram-from (jget o "histIsre"))
-                                         :hist-osre (kl-histogram-from (jget o "histOsre"))))
+                                         :hist-osre (kl-histogram-from (jget o "histOsre"))
+                                         :kind (jstring o "kind" "episode")
+                                         :quiet-steps (truncate (jnumber o "quietSteps" 3))
+                                         :episodes (coerce (or (jget o "episodes") #()) 'list)))
                         (rec (kline-record tr k "interrupted" "shutdown" (kl-stamp tr (funcall (klt-tick tr)) step commit)
                                            +json-null+ nil step nil)))
                    (setf (jget rec "activeAfter") (jget o "focalActiveAfter"))
@@ -1323,6 +1427,7 @@ KLT-CAPTURE to nil, which leaves the store and its checkpoint untouched."
         (klt-carries tr) nil (klt-baseline-set tr) nil (klt-capture tr) t)
   (clrhash (klt-chains tr))
   (clrhash (klt-member-of tr))
+  (clrhash (klt-rest tr))
   (clrhash (klt-closed tr))
   (clrhash (klt-baseline tr))
   (clrhash (klt-current tr))
@@ -1345,7 +1450,9 @@ KLT-CAPTURE to nil, which leaves the store and its checkpoint untouched."
   (obj "commit" (klt-last-commit tr)
        "open" (vectorize
                (mapcar (lambda (k)
-                         (obj "id" (klo-id k) "focal" (obj "machine" (klo-machine k) "sequence" (klo-sequence k))
+                         (obj "id" (klo-id k) "kind" (klo-kind k)
+                              "focal" (obj "machine" (klo-machine k)
+                                           "sequence" (if (string= (klo-kind k) "flow") +json-null+ (klo-sequence k)))
                               "open" (klo-open k) "path" (vectorize (klo-path k)) "held" (vectorize (klo-held k))))
                        (sort (copy-list (klt-open tr))
                              (lambda (a b)
@@ -1411,7 +1518,10 @@ KLT-CAPTURE to nil, which leaves the store and its checkpoint untouched."
                         "controls" (let ((c (obj "klineCapture" (json-bool (klt-capture tr))
                                                  "klineFeedbackHops" (klt-feedback-hops tr)
                                                  "klineStoreMaxBytes" (klt-store-max-bytes tr))))
-                                     (unless (string= format "re-kline/1") (setf (jget c "klineMaxSpan") (klt-max-span tr)))
+                                     (unless (string= format "re-kline/1")
+                                       (setf (jget c "klineMaxSpan") (klt-max-span tr)
+                                             (jget c "klineFlowCapture") (json-bool (klt-flow-capture tr))
+                                             (jget c "klineQuietSteps") (klt-quiet-steps tr)))
                                      c)
                         "count" count "sha256" (sha256-hex body)))
               body))))
