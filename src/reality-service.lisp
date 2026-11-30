@@ -3309,6 +3309,33 @@ its block held by a machine that no longer exists."
     (declare (ignore tag))
     (json-response body status)))
 
+(defun replica-clone-in-state (state machine-id)
+  "The replica clone (SURFACE_SPEC \"Replica clone: no asset, no envelope\";
+RealityEngine_CI#935): MACHINE-ID cloned for another instance, a sandbox
+replica. Nothing is registered, allocated or counted, and no cloneable gate
+applies. The answer is the declared form exactly as the corpus fingerprint
+hashes it (refresh-corpus-fingerprint), with its line hash."
+  (let ((m (gethash machine-id (reality-state-machines state)))
+        (instance (reality-state-engine-instance state)))
+    (if (null m)
+        (clone-refusal 404 "Machine not found")
+        (let* ((declared (or (machine-declared m) (obj "name" (machine-name m))))
+               (body (obj "replica" t
+                          "machineId" machine-id
+                          "engineInstance" (if (zerop (length instance)) +json-null+ instance)
+                          "name" (machine-name m)
+                          "sha256" (sha256-hex (jcs declared))
+                          "declared" declared)))
+          (when (machine-clone-of m)
+            (let ((held (obj "assetId" (machine-asset-id m)
+                             "envelopeId" (machine-envelope-id m)
+                             "cloneOf" (machine-clone-of m)
+                             "cloneId" machine-id))
+                  (c (clone-space-find (reality-state-clone-space state) #'clone-clone-id machine-id)))
+              (when c (setf (jget held "generation") (clone-generation c)))
+              (setf (jget body "asset") held)))
+          (list :respond 200 body)))))
+
 (defun clone-machine-in-state (state machine-id asset envelope)
   (let* ((machines (reality-state-machines state))
          (space (reality-state-clone-space state))
@@ -3630,12 +3657,19 @@ its block held by a machine that no longer exists."
                    (let ((machine-id (percent-decode (gethash "machineId" params)))
                          (asset (gethash "asset" query))
                          (envelope (gethash "envelope" query)))
-                     (if (or (null asset) (zerop (length asset)) (null envelope) (zerop (length envelope)))
-                         (error-response "asset and envelope are required" 400)
-                         (respond
-                          (actor-ask actor
-                                     (lambda (state)
-                                       (clone-machine-in-state state machine-id asset envelope))))))))
+                     (let ((no-asset (or (null asset) (zerop (length asset))))
+                           (no-envelope (or (null envelope) (zerop (length envelope)))))
+                       (cond
+                         ;; Neither driver: a replica clone (CI#935).
+                         ((and no-asset no-envelope)
+                          (respond (actor-ask actor (lambda (state) (replica-clone-in-state state machine-id)))))
+                         ((or no-asset no-envelope)
+                          (error-response "asset and envelope go together: give both, or neither for a replica clone" 400))
+                         (t
+                          (respond
+                           (actor-ask actor
+                                      (lambda (state)
+                                        (clone-machine-in-state state machine-id asset envelope))))))))))
      (make-route "POST" "/api/engine/recycle/machine/:cloneId"
                  (lambda (params body query)
                    (declare (ignore body))
