@@ -148,18 +148,26 @@ rebuild, three times per launch, the first time a runner comes up with a cold
   the same algorithm as RealityEngine_CPP `src/kline.cpp`: the tracker reads
   each committed step's sequence results and the machines' active events,
   never re-deriving the transition rule, and appends closed K-lines
-  (`re-kline/1`) and `sustain-end` events to `<INSTANCE_KLINE_DIR>/<uuid>/`
+  (`re-kline/2`, SURFACE_SPEC "Windows" phase 1 and its "Readings that pin
+  the rules", RealityEngine_CI#911) and `sustain-end` events to `<INSTANCE_KLINE_DIR>/<uuid>/`
   (default the clock dir's sibling `klines/`), fsynced before the completion
   is published, with `open.json` checkpointed. SHA-256 is libcrypto's
   `EVP_Digest` through CFFI (cl+ssl loads it); the fingerprint hashes each
   machine's `declared` form, copied at load before the loader writes into the
   parsed tree. The controls `klineCapture` (default `false` until the PE half
-  lands; owner, 2026-11-26), `klineFeedbackHops` and `klineStoreMaxBytes` are
+  lands; owner, 2026-11-26), `klineFeedbackHops`, `klineMaxSpan` (default 256,
+  in [1, 65536], applied at open) and `klineStoreMaxBytes` are
   on `/api/engine/config`, as on C++ and Scala; `RE_KLINE_CAPTURE=1` sets
   capture's initial value. Off leaves the store untouched; on closes what the
   checkpoint holds first (`kline-start-capture`). The routes are in
   `docs/openapi/reality-engine.yaml`. `tests/kline-tests.lisp` covers the boundaries
-  and the store.
+  and the store, and each window rule, the same cases as C++ `tests/kline_tests.cpp`:
+  the interest histogram, a dwell run, a loop with re-entry into an initial event,
+  an `entry` after capture starts mid-drive (`kline-set-baseline`, also called after
+  a restore), `windowed` and its continuation, an RS1 -> RS2 chain with `fed-back`
+  and `feedback`, a self-feeding run, and CES disjointness. The loader signals
+  `ces-not-disjoint` for a machine whose CESs are not disjoint: boot skips it, and
+  the POST routes answer 422.
 - The PE half (`src/isre.lisp`) records one `re-isre-composition/1` per
   completed push into `<INSTANCE_ISRE_DIR>/<pe_uuid>/` (the K-line store's
   format, keyed by the RE's commit), as RealityEngine_CPP `src/isre.cpp` does:

@@ -614,7 +614,10 @@ trip never holds up a step (#900). Off is 503, and so is a store that cannot ans
           ;; A restore is a reset for K-line capture: open K-lines close
           ;; interrupted/reset. It commits no step, so lamport does not tick.
           (when (and (reality-state-klines state) (klt-capture (reality-state-klines state)))
-            (handler-case (kline-on-reset (reality-state-klines state)) (error (e) (kline-failed state e))))
+            (handler-case (progn (kline-on-reset (reality-state-klines state))
+                                 ;; The paths it restored in flight open `entry` K-lines.
+                                 (kline-set-baseline (reality-state-klines state) (reality-state-machines state)))
+              (error (e) (kline-failed state e))))
           (list 200 (obj "digest" (jget snap "digest")
                          "step" (if corpus (truncate (jnumber (jget kl "span") "to" 0))
                                     (1- (reality-state-step-count state))))))))))
@@ -3072,7 +3075,9 @@ list differed by order alone."
                      (list :refused "klineCapture requires a boolean `value`" 400)
                      (let ((tracker (reality-state-klines state)))
                        (cond ((and (eq v t) (not (klt-capture tracker)))
-                              (handler-case (kline-start-capture tracker)
+                              (handler-case (progn (kline-start-capture tracker)
+                                                   ;; Mid-drive: the paths in flight open `entry` K-lines.
+                                                   (kline-set-baseline tracker (reality-state-machines state)))
                                 (error (e) (kline-failed state e))))
                              ((eq v +json-false+) (setf (klt-capture tracker) nil)))
                        (current state)))))
@@ -3082,6 +3087,11 @@ list differed by order alone."
      (kline-number-control "klineFeedbackHops" 3 16
                            (lambda (state) (klt-feedback-hops (reality-state-klines state)))
                            (lambda (state v) (setf (klt-feedback-hops (reality-state-klines state)) v)))
+     ;; klineMaxSpan, applied to K-lines that open after it changes (SURFACE_SPEC "Windows").
+     (kline-number-control "klineMaxSpan" 256 65536
+                           (lambda (state) (klt-max-span (reality-state-klines state)))
+                           (lambda (state v) (setf (klt-max-span (reality-state-klines state)) v))
+                           :min 1)
      (kline-number-control "klineStoreMaxBytes" 2147483648 9007199254740991
                            (lambda (state) (klt-store-max-bytes (reality-state-klines state)))
                            (lambda (state v)
@@ -3106,15 +3116,15 @@ list differed by order alone."
                        result))))
            (lambda (state) (set-transitions-inhibited state nil nil))))))
 
-(defun kline-number-control (name declared-default max read write)
-  "An engine-scoped whole number in [0, MAX], as arbitrationWindow is written."
+(defun kline-number-control (name declared-default max read write &key (min 0))
+  "An engine-scoped whole number in [MIN, MAX], as arbitrationWindow is written."
   (flet ((current (state) (control-json name "engine" (funcall read state) declared-default)))
     (list name "engine"
           #'current
           (lambda (state body)
             (let ((v (jget body "value" :missing)))
-              (if (or (eq v :missing) (not (realp v)) (/= v (truncate v)) (minusp v) (> v max))
-                  (list :refused (format nil "~a requires a whole-number `value` in [0, ~d]" name max) 400)
+              (if (or (eq v :missing) (not (realp v)) (/= v (truncate v)) (< v min) (> v max))
+                  (list :refused (format nil "~a requires a whole-number `value` in [~d, ~d]" name min max) 400)
                   (progn (funcall write state (truncate v)) (current state)))))
           (lambda (state) (funcall write state declared-default) (current state)))))
 
@@ -3273,6 +3283,16 @@ list differed by order alone."
   "A clone changes only through recycle: PUT, PATCH or DELETE on one would leave
 its block held by a machine that no longer exists."
   (clone-refusal 409 "a clone changes only through POST /api/engine/recycle/machine/:cloneId"))
+
+(defun not-disjoint-response (c)
+  "SURFACE_SPEC \"CESs are disjoint\": nothing is interned."
+  (json-response (obj "error" "CESs are not disjoint" "machine" (ces-not-disjoint-machine c)
+                      "events" (vectorize (ces-not-disjoint-events c)))
+                 422))
+
+(defmacro refusing-not-disjoint (&body body)
+  `(handler-case (progn ,@body)
+     (ces-not-disjoint (c) (not-disjoint-response c))))
 
 (defun respond (result)
   (destructuring-bind (tag status body) result
@@ -3858,7 +3878,7 @@ its block held by a machine that no longer exists."
      ;; a caller has no other way to learn what it received.
      (make-route "POST" "/api/machines" (lambda (_ body query)
                                           (declare (ignore _ query))
-                                          (state-json (lambda (state)
+                                          (refusing-not-disjoint (state-json (lambda (state)
                                                         ;; A declared id is kept only when no resident machine holds
                                                         ;; it (SURFACE_SPEC, "POST /api/machines keeps a declared id";
                                                         ;; owner decision 2026-10-18). Reusing a held one made PUT-MACHINE
@@ -3872,10 +3892,10 @@ its block held by a machine that no longer exists."
                                                           (put-machine state machine)
                                                           (obj "success" t
                                                                "versioned" (json-bool versioned)
-                                                               "machine" (machine-json machine :full t)))))))
+                                                               "machine" (machine-json machine :full t))))))))
      (make-route "PUT" "/api/machines/:id" (lambda (params body query)
                                              (declare (ignore query))
-                                             (respond (actor-ask actor
+                                             (refusing-not-disjoint (respond (actor-ask actor
                                                          (lambda (state)
                                                            (let* ((id (gethash "id" params))
                                                                   (old (gethash id (reality-state-machines state))))
@@ -3885,7 +3905,7 @@ its block held by a machine that no longer exists."
                                                                    ;; A replaced corpus machine keeps its file.
                                                                    (when old (setf (machine-source-file machine) (machine-source-file old)))
                                                                    (put-machine state machine)
-                                                                   (list :respond 200 (obj "success" t "machine" (machine-json machine :full t)))))))))))
+                                                                   (list :respond 200 (obj "success" t "machine" (machine-json machine :full t))))))))))))
      (make-route "PATCH" "/api/machines/:id" (lambda (params body query)
                                                (declare (ignore query))
                                                (let ((result (actor-ask actor
@@ -4000,13 +4020,15 @@ its block held by a machine that no longer exists."
                                                                        (obj "success" t
                                                                             "machine" (machine-json machine :full (not (reality-state-machine-json-summary-p state)))
                                                                             "message" "Machine loaded successfully"))))
+                                                     (ces-not-disjoint (c) (not-disjoint-response c))
                                                      (error (c) (error-response (princ-to-string c) 404)))))
      (make-route "POST" "/api/machines/json/import" (lambda (_ body query)
                                                      (declare (ignore _ query))
-                                                     (state-json (lambda (state)
-                                                                   (let ((machine (machine-from-json body)))
-                                                                     (put-machine state machine)
-                                                                     (obj "success" t "machine" (machine-json machine :full t)))))))
+                                                     (refusing-not-disjoint
+                                                       (state-json (lambda (state)
+                                                                     (let ((machine (machine-from-json body)))
+                                                                       (put-machine state machine)
+                                                                       (obj "success" t "machine" (machine-json machine :full t))))))))
      ;; The export is a CORPUS DOCUMENT and must satisfy the corpus schema.
      ;;
      ;; It declares `version: "1.0.0"` in the `{version, machine}` envelope,
@@ -4384,7 +4406,9 @@ its block held by a machine that no longer exists."
                            (error-response "since and limit are non-negative integers" 400)
                            (json-response (actor-ask actor (lambda (state)
                                                              (kline-list (reality-state-klines state) (q "outcome") (q "machine")
-                                                                         (q "sequence") since limit)))))))))
+                                                                         (q "sequence") since limit
+                                                                         :kind (q "kind") :open-reason (q "openReason")
+                                                                         :chain (q "chain"))))))))))
      ;; The Lamport clock (#296): instance UUID, Lamport value, newest step.
      (make-route "GET" "/api/engine/clock" (lambda (_ body query)
                                              (declare (ignore _ body query))
