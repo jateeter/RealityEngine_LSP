@@ -751,12 +751,18 @@ writes per source.  Callers now place the payload themselves."
                              (index (min cursor (1- (length inputs)))))
                         (nth index inputs)))))
                  ((string= (source-kind source) "sensor")
-                  ;; TTL eviction — when a sensor source has gone stale we
-                  ;; drop its contribution to the assembled vector.  Matches
-                  ;; CPP behaviour where the C++ engine's sample path checks
-                  ;; the TTL window on every sample call.
-                  (when (not (sensor-stale-p source))
-                    (source-last-value source)))
+                  ;; TTL eviction: a sensor past its TTL still writes its
+                  ;; region, with zeros, as C++ (`reality.cpp', the sample
+                  ;; path returns a zero vector of the region's length) and
+                  ;; Scala do. Returning nothing instead left the cells
+                  ;; unwritten: the assembled values agreed (unwritten cells
+                  ;; are zero), but the ISRE composition dropped the sensor
+                  ;; from `sources' and the Source-vs-OSRE fold could let
+                  ;; feedback win a cell the other runtimes give the sensor
+                  ;; (RealityEngine_CI#906).
+                  (if (sensor-stale-p source)
+                      (make-list length :initial-element 0.0d0)
+                      (source-last-value source)))
                  (t
                   (simulated-payload source length step)))))
       (when payload
