@@ -2822,6 +2822,10 @@ print('locked', flush=True); time.sleep(60)"
     (let ((vec (reality-engine-lsp::assemble-perception-vector engine)))
       (assert-equal 0.7d0 (nth 0 vec) "fresh sensor contributes its value")
       (assert-equal 0.0d0 (nth 1 vec) "stale sensor contributes zero"))
+    ;; ...and it still writes its region (zeros), as C++ and Scala do, so the
+    ;; ISRE composition lists it as the cell's writer (RealityEngine_CI#906).
+    (assert-equal '(0.0d0) (reality-engine-lsp::sample-source stale 4 0)
+                  "stale sensor writes zeros over its region, not nothing")
     ;; Derived freshness is NOT part of the sensor payload (#176). `ageMs` and
     ;; `stale` were emitted here and by the Manager TypeScript PE, and by
     ;; neither C++ nor Scala, so GET /api/sources could not be byte-compared
