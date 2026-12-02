@@ -80,7 +80,10 @@ and 127.0.0.1), a revoked client and a client from another CA."
            (push (reality-engine-lsp::start-http-server
                   re-port (list (reality-engine-lsp::make-route "GET" "/health"
                                                                 (lambda (&rest _) (declare (ignore _))
-                                                                  (reality-engine-lsp::json-response (reality-engine-lsp::obj "status" "ok"))))))
+                                                                  (reality-engine-lsp::json-response (reality-engine-lsp::obj "status" "ok"))))
+                                (reality-engine-lsp::make-route "POST" "/json"
+                                                                (lambda (&rest _) (declare (ignore _))
+                                                                  (reality-engine-lsp::json-response (reality-engine-lsp::obj "ok" t))))))
                  acceptors)
            (let ((base (format nil "https://127.0.0.1:~a" re-port)))
              (assert-equal "ok" (reality-engine-lsp::jget (reality-engine-lsp::http-get-json (format nil "~a/health" base)) "status")
@@ -108,6 +111,17 @@ and 127.0.0.1), a revoked client and a client from another CA."
              (let ((again (session "-sess_in")))
                (assert-true (and (search "Reused, TLSv1.3" again) (tls-answered again 200))
                             "serve: a resumed TLS 1.3 session is served")))
+           ;; A body that is not valid JSON is 400 with the error envelope, and
+           ;; the message carries no Lisp internals (RealityEngine_CI#691, LSP#178).
+           (dolist (bad '("{nope" "[1," "hello"))
+             (let ((out (tls-sh (format nil "( printf 'POST /json HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: ~a\\r\\nConnection: close\\r\\n\\r\\n~a'; sleep 1 ) | perl -e 'alarm shift; exec @ARGV' 5 ~a s_client -quiet -no_ign_eof -connect 127.0.0.1:~a -servername localhost -CAfile ~a/ca.crt ~a"
+                                        (length bad) bad (tls-openssl) re-port dir own))))
+               (assert-true (tls-answered out 400) (format nil "malformed body ~s: 400" bad))
+               (assert-true (search "{\"error\":\"invalid JSON body" out) (format nil "malformed body ~s: the error envelope" bad))
+               (assert-true (not (search "SB-IMPL" out)) (format nil "malformed body ~s: no Lisp internals" bad))))
+           (let ((ok (tls-sh (format nil "( printf 'POST /json HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\n{}'; sleep 1 ) | perl -e 'alarm shift; exec @ARGV' 5 ~a s_client -quiet -no_ign_eof -connect 127.0.0.1:~a -servername localhost -CAfile ~a/ca.crt ~a"
+                                     (tls-openssl) re-port dir own))))
+             (assert-true (tls-answered ok 200) "a valid JSON body still reaches the route"))
            (let ((brief (tls-s-client dir re-port "/health" (format nil "~a -brief" own))))
              (assert-true (or (search "TLS_AES_256_GCM_SHA384" brief) (search "TLS_CHACHA20_POLY1305_SHA256" brief))
                           "serve: the negotiated suite is in the profile"))

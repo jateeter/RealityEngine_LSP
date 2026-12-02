@@ -122,9 +122,19 @@ Must be called on the request thread — the hunchentoot context is dynamic."
        (setf (hunchentoot:content-type*) nil)
        "")
       (route
-       (let ((params (match-pattern (route-pattern route) path)))
+       (let ((params (match-pattern (route-pattern route) path))
+             (body nil))
+         ;; A body that is not valid JSON is bad input: 400 with the error
+         ;; envelope, never a 500 (SURFACE_SPEC.md "Error envelope", owner
+         ;; ruling 2026-11-01, RealityEngine_CI#691, LSP#178). The message is
+         ;; fixed: yason's condition names an SB-IMPL string stream, which is
+         ;; this runtime's internals.
+         (handler-case (setf body (request-body-json))
+           (error ()
+             (return-from dispatch-matched
+               (error-response "invalid JSON body: the request body is not valid JSON" 400))))
          (handler-case
-             (funcall (route-handler route) params (request-body-json) (query-params))
+             (funcall (route-handler route) params body (query-params))
            (error (condition)
              (error-response (princ-to-string condition) 500)))))
       (t (error-response (format nil "No route for ~a ~a" method path) 404)))))
