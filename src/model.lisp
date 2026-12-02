@@ -546,6 +546,15 @@ another."
                   ((string> na nb) nil)
                   (t (and (string< (or (sequence-id a) "") (or (sequence-id b) "")) t)))))))
 
+(defun machine-sequences-by-id (machine)
+  "Sequences ordered by id: the canonical order of the representative pick
+(owner ruling 2026-12-02, RealityEngine_CI#678). machineOutput is the first
+asserting member walking sequences by id and, within each, events by id, the
+order C++, Scala and Rust use. MACHINE-SEQUENCE-LIST keeps (name, id) for the
+listings that are ordered by name."
+  (sort (object-values (machine-sequences machine))
+        (lambda (a b) (and (string< (or (sequence-id a) "") (or (sequence-id b) "")) t))))
+
 (defun machine-summary-json (machine)
   "Minimal projection used by the PE catalog refresher — id, name, metadata only.
 Omits sequences, vectors, and perceptualMapping to keep the response small."
@@ -772,7 +781,7 @@ was evaluated with the weaker predicate no matter what the loader recorded
         (sequence-outputs (make-hash-table :test #'equal))
         (all-outputs nil)
         (sequences-with-output 0))
-    (dolist (sequence (machine-sequence-list machine))
+    (dolist (sequence (machine-sequences-by-id machine))
       (let* ((result (transition-sequence sequence input :override override))
              (outputs (jget result "%outputs")))
         (remhash "%outputs" result)

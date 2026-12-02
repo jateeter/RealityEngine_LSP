@@ -1861,7 +1861,41 @@ print('locked', flush=True); time.sleep(60)"
                      "pings are counted")
         (assert-true (> received 5) "messages were delivered")))))
 
+(defun two-sequence-pick-machine ()
+  "Two sequences that both assert on input [1]. Their NAME order (alpha, zeta)
+is the reverse of their ID order (a-seq, b-seq)."
+  (flet ((seq (id name out)
+           (reality-engine-lsp::obj
+            "id" id "name" name
+            "events" (reality-engine-lsp::vectorize
+                      (list (reality-engine-lsp::obj
+                             "id" (format nil "~a-v" id) "isInitial" t
+                             "elements" (reality-engine-lsp::vectorize (list (reality-engine-lsp::obj "value" 1)))
+                             "outputEvents" (reality-engine-lsp::vectorize
+                                             (list (reality-engine-lsp::obj
+                                                    "id" (format nil "~a-out" id)
+                                                    "vector" (reality-engine-lsp::vectorize out))))))))))
+    (machine-from-json
+     (reality-engine-lsp::obj
+      "id" "pick-order" "name" "pick-order" "arbiterRule" "or"
+      "perceptualMapping" (reality-engine-lsp::obj
+                           "input" (reality-engine-lsp::obj "offset" 0 "length" 1)
+                           "output" (reality-engine-lsp::obj "offset" 1 "length" 2))
+      "sequences" (reality-engine-lsp::vectorize
+                   (list (seq "b-seq" "alpha" (list 0 1))
+                         (seq "a-seq" "zeta" (list 1 0))))))))
+
+(defun test-pick-order-by-id ()
+  "RealityEngine_CI#678 (owner ruling 2026-12-02): machineOutput is the first
+asserting member walking sequences by id, not by name."
+  (let* ((result (process-machine-input (two-sequence-pick-machine) (list 1)))
+         (pick (reality-engine-lsp::transition-result-machine-output result)))
+    (assert-true pick "both sequences assert, so there is a pick")
+    (assert-equal '(1 0) (coerce (reality-engine-lsp::output-vector-vector pick) 'list)
+                  "the pick is a-seq's output (first by id), not b-seq's (first by name)")))
+
 (defun run-tests ()
+  (test-pick-order-by-id)
   (test-engine-controls-sorted)
   (test-mqtt-client-keepalive-and-reconnect)
   (uiop:symbol-call '#:reality-engine-lsp.tests '#:test-clone-space)
