@@ -765,13 +765,12 @@ manifest; matching rows gain semanticsIri/semanticsHash (roadmap M4)."
                           (subseq full (length dir-name))
                           (file-namestring path)))
                  (rel-clean (substitute #\/ #\\ rel))
+                 ;; A catalog of files, never opened (SURFACE_SPEC "The corpus
+                 ;; file catalog", RealityEngine_CI#677, option C). The
+                 ;; placeholders name/description/version/metadata/sequenceCount
+                 ;; are gone: Scala read real values, a 2-1 split on all five.
                  (row (obj "filename" (file-namestring path)
-                           "relFile" rel-clean
-                           "name" (pathname-name path)
-                           "description" ""
-                           "version" "1.0.0"
-                           "metadata" (obj)
-                           "sequenceCount" 0)))
+                           "relFile" rel-clean)))
             (when semantics-by-key
               (let ((entry (jget semantics-by-key (semantics-key-for-rel rel-clean))))
                 (when (jobject-p entry)
