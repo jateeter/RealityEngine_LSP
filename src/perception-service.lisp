@@ -250,14 +250,17 @@ the whole set sorted by key, per the contract."
    :localai-allowed-operations nil
    :healthkit-scopes (make-hash-table :test #'equal)
    :localai-allowed-source nil
-   :ollama-base-url (trim-trailing-slashes (env "OLLAMA_BASE_URL" "http://localhost:11434"))
+   :ollama-base-url (default-ollama-base-url)
    ;; Canonical default shared by every runtime; override per engine with
    ;; OLLAMA_MODEL. See RealityEngine_CI/docs/OLLAMA_INTEGRATION.md.
    :ollama-model (env "OLLAMA_MODEL" "nemotron-3-nano:4b-mlx")
    :ollama-completion-source-mapping-id (env "OLLAMA_COMPLETION_SOURCE_MAPPING_ID" "agent-completion-risk")
    ;; The local LLM, never a cloud provider by default (owner ruling
-   ;; 2026-11-01, SURFACE_SPEC.md § Integrations; RealityEngine_CI#692).
-   :openai-base-url (trim-trailing-slashes (env "OPENAI_BASE_URL" "http://localhost:11434/v1"))
+   ;; 2026-11-01, SURFACE_SPEC.md § Integrations; RealityEngine_CI#692): the
+   ;; Ollama base URL's /v1, so on the TLS lane it follows OLLAMA_BASE_URL to
+   ;; Ollama's front rather than naming a plaintext URL of its own.
+   :openai-base-url (trim-trailing-slashes
+                     (env "OPENAI_BASE_URL" (format nil "~a/v1" (default-ollama-base-url))))
    :openai-model (env "OPENAI_MODEL" "nemotron-3-nano:4b-mlx")
    :openai-completion-source-mapping-id (env "OPENAI_COMPLETION_SOURCE_MAPPING_ID" "agent-completion-risk")
    :openai-api-key (or (env "OPENAI_API_KEY" nil) "")
@@ -285,6 +288,11 @@ the whole set sorted by key, per the contract."
     (loop while (and (> end 0) (char= (char value (1- end)) #\/))
           do (decf end))
     (subseq value 0 end)))
+
+(defun default-ollama-base-url ()
+  "The engine's local LLM: OLLAMA_BASE_URL, else Ollama on this host. The
+OpenAI route defaults to its /v1 (RealityEngine_CI#692)."
+  (trim-trailing-slashes (env "OLLAMA_BASE_URL" "http://localhost:11434")))
 
 (defun make-default-source-mappings ()
   (let ((mappings (make-hash-table :test #'equal)))
