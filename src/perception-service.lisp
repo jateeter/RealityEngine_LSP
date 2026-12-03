@@ -255,8 +255,10 @@ the whole set sorted by key, per the contract."
    ;; OLLAMA_MODEL. See RealityEngine_CI/docs/OLLAMA_INTEGRATION.md.
    :ollama-model (env "OLLAMA_MODEL" "nemotron-3-nano:4b-mlx")
    :ollama-completion-source-mapping-id (env "OLLAMA_COMPLETION_SOURCE_MAPPING_ID" "agent-completion-risk")
-   :openai-base-url (trim-trailing-slashes (env "OPENAI_BASE_URL" "https://api.openai.com/v1"))
-   :openai-model (env "OPENAI_MODEL" "gpt-5")
+   ;; The local LLM, never a cloud provider by default (owner ruling
+   ;; 2026-11-01, SURFACE_SPEC.md § Integrations; RealityEngine_CI#692).
+   :openai-base-url (trim-trailing-slashes (env "OPENAI_BASE_URL" "http://localhost:11434/v1"))
+   :openai-model (env "OPENAI_MODEL" "nemotron-3-nano:4b-mlx")
    :openai-completion-source-mapping-id (env "OPENAI_COMPLETION_SOURCE_MAPPING_ID" "agent-completion-risk")
    :openai-api-key (or (env "OPENAI_API_KEY" nil) "")
    :acp-enabled-p (env-bool "ACP_ENABLED" t)
@@ -708,10 +710,14 @@ letting the two runtimes disagree on order for the same endpoint."
                        (setf (perception-state-ollama-completion-source-mapping-id state)
                              (jstring item "completionSourceMappingId"))))
                     ((string= kind "openai")
-                     (when (jstring item "baseUrl" nil)
+                     ;; The environment wins over the file, as for Ollama
+                     ;; above and in the C++ PE.
+                     (when (and (jstring item "baseUrl" nil)
+                                (not (env-set-p "OPENAI_BASE_URL")))
                        (setf (perception-state-openai-base-url state)
                              (trim-trailing-slashes (jstring item "baseUrl"))))
-                     (when (jstring item "model" nil)
+                     (when (and (jstring item "model" nil)
+                                (not (env-set-p "OPENAI_MODEL")))
                        (setf (perception-state-openai-model state) (jstring item "model")))
                      (when (jstring item "completionSourceMappingId" nil)
                        (setf (perception-state-openai-completion-source-mapping-id state)
@@ -2079,18 +2085,25 @@ it is accepted as an alternative to the body bridgeToken/token fields."
          "statusEndpoint" "/api/integrations/ollama/status"
          "dispatchEndpoint" "/api/integrations/ollama/dispatch")))
 
+;; The bearer only when OPENAI_API_KEY is set; its absence is not an error
+;; (RealityEngine_CI#692).
+(defun openai-auth-headers (state)
+  (let ((key (or (perception-state-openai-api-key state) "")))
+    (when (plusp (length key))
+      (list (cons "Authorization" (format nil "Bearer ~a" key))))))
+
 (defun openai-status-json (state &optional (probe t))
   (let ((reachable nil)
         (models +json-null+)
         (error +json-null+))
-    (when (and probe (> (length (or (perception-state-openai-api-key state) "")) 0))
+    ;; The key is optional (RealityEngine_CI#692): ask the endpoint either way.
+    (when probe
       (handler-case
           (progn
             (setf models (http-request-json
                           (format nil "~a/models" (perception-state-openai-base-url state))
                           :method :get
-                          :headers (list (cons "Authorization"
-                                               (format nil "Bearer ~a" (perception-state-openai-api-key state))))))
+                          :headers (openai-auth-headers state)))
             (setf reachable t))
         (error (condition)
           (setf error (princ-to-string condition)))))
@@ -2230,36 +2243,54 @@ PEs: all engines must send or omit `format` identically for a model
                 (jstring content "refusal" nil))
         (error "OpenAI response was refused")))))
 
+;; A request's own `text`, or an explicit `responseFormatMode`, wins. A model
+;; that cannot take a schema gets no `text` and the completion contract in its
+;; instructions instead, byte for byte the text the Ollama route appends (owner
+;; ruling 2026-11-01, SURFACE_SPEC.md § Integrations; RealityEngine_CI#693).
+(defun build-openai-payload (record body model mapping)
+  (let* ((instructions "Return concise JSON. If committing a PE completion, include numeric values.")
+         (payload (obj "model" model
+                       "instructions" instructions
+                       "input" (dispatch-record-prompt record)))
+         (mode (jstring body "responseFormatMode" nil)))
+    (cond ((jobject-p (jget body "text"))
+           (setf (jget payload "text") (jget body "text")))
+          (mode
+           (setf (jget payload "text")
+                 (if (string= mode "json-object")
+                     (obj "format" (obj "type" "json_object"))
+                     (openai-text-format-for-mapping mapping))))
+          ((ollama-model-supports-structured-output-p model)
+           (setf (jget payload "text") (openai-text-format-for-mapping mapping)))
+          (t
+           (setf (jget payload "instructions")
+                 (concatenate 'string instructions (completion-contract-prompt mapping)))))
+    payload))
+
 (defun dispatch-openai (state body)
   (let* ((id (or (jstring body "dispatchId" nil) (jstring body "id" nil)))
          (record (and id (lookup-dispatch-record state id))))
     (unless record
       (return-from dispatch-openai (obj "success" +json-false+ "error" "dispatch record not found")))
-    (when (zerop (length (or (perception-state-openai-api-key state) "")))
-      (return-from dispatch-openai (obj "success" +json-false+ "error" "OPENAI_API_KEY is not configured")))
     (update-dispatch-record state id (obj "status" "delivering" "adapter" "openai" "provider" "openai" "incrementAttempts" t))
     (handler-case
         (let* ((model (or (jstring body "model" nil) (perception-state-openai-model state)))
                (mapping-id (or (jstring body "sourceMappingId" nil)
                                (perception-state-openai-completion-source-mapping-id state)))
                (mapping (and mapping-id (source-mapping-by-id state mapping-id)))
-               (payload (obj "model" model
-                             "instructions" "Return concise JSON. If committing a PE completion, include numeric values."
-                             "input" (dispatch-record-prompt record)))
+               (payload nil)
                (response nil)
                (content "")
                (values nil)
                (completion +json-null+))
           (when (and mapping-id (not mapping))
             (error "Unknown sourceMappingId \"~a\"" mapping-id))
-          (unless (jobject-p (jget payload "text"))
-            (setf (jget payload "text") (openai-text-format-for-mapping mapping)))
+          (setf payload (build-openai-payload record body model mapping))
           (setf response (http-request-json
                           (format nil "~a/responses" (perception-state-openai-base-url state))
                           :method :post
                           :payload payload
-                          :headers (list (cons "Authorization"
-                                               (format nil "Bearer ~a" (perception-state-openai-api-key state))))))
+                          :headers (openai-auth-headers state)))
           (assert-openai-response-ready response)
           (setf content (openai-response-text response))
           (setf values (completion-values-from-content content mapping))

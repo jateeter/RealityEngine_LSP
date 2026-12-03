@@ -1941,10 +1941,58 @@ the file; nothing read from inside it."
     (assert-equal 0.7d0 (reality-engine-lsp::reality-state-match-threshold state)
                   "no parameter changes nothing")))
 
+;; SURFACE_SPEC.md § Integrations (RealityEngine_CI#692, #693;
+;; RealityEngine_LSP#179, #180): the OpenAI route defaults to the local LLM, the
+;; key is optional, and nemotron-3-nano gets no text.format but the completion
+;; contract in its instructions.
+(defun test-openai-route-local-default ()
+  (let ((state (reality-engine-lsp::make-perception-state-from-config
+                :dimension 16 :reality-url "http://localhost:3299"
+                :localai-url "http://localhost:8000"
+                :localai-machine-dir "../localAIStack/data/machines")))
+    (unless (reality-engine-lsp::env-set-p "OPENAI_BASE_URL")
+      (assert-equal "http://localhost:11434/v1" (reality-engine-lsp::perception-state-openai-base-url state)
+                    "OpenAI base URL defaults to the local LLM"))
+    (unless (reality-engine-lsp::env-set-p "OPENAI_MODEL")
+      (assert-equal "nemotron-3-nano:4b-mlx" (reality-engine-lsp::perception-state-openai-model state)
+                    "OpenAI model defaults to the universe model"))
+    (setf (reality-engine-lsp::perception-state-openai-api-key state) "")
+    (assert-true (null (reality-engine-lsp::openai-auth-headers state))
+                 "no OPENAI_API_KEY: no Authorization header, and no refusal")
+    (setf (reality-engine-lsp::perception-state-openai-api-key state) "sk-x")
+    (assert-equal '(("Authorization" . "Bearer sk-x")) (reality-engine-lsp::openai-auth-headers state)
+                  "a key is sent as a bearer"))
+  (let* ((record (reality-engine-lsp::obj "id" "d1" "envelope" (reality-engine-lsp::obj "k" 1)))
+         (mapping (reality-engine-lsp::obj "id" "m" "extract"
+                                           (reality-engine-lsp::obj "type" "json" "pointers"
+                                                                    (reality-engine-lsp::vectorize (list "/completed" "/confidence")))))
+         (empty (reality-engine-lsp::obj))
+         (contract (reality-engine-lsp::completion-contract-prompt mapping)))
+    (let ((p (reality-engine-lsp::build-openai-payload record empty "nemotron-3-nano:4b-mlx" mapping)))
+      (assert-true (null (reality-engine-lsp::jget p "text")) "nemotron-3-nano: no text.format")
+      (let ((ins (reality-engine-lsp::jget p "instructions")))
+        (assert-true (search contract ins) "nemotron-3-nano: the completion contract is in instructions")
+        (assert-equal (length ins) (+ (search contract ins) (length contract))
+                      "the contract is appended at the end")))
+    (let ((p (reality-engine-lsp::build-openai-payload record empty "gemma3:4b" mapping)))
+      (assert-equal "json_schema" (reality-engine-lsp::jget (reality-engine-lsp::jget (reality-engine-lsp::jget p "text") "format") "type")
+                    "a structured-output model keeps the strict json_schema")
+      (assert-true (null (search contract (reality-engine-lsp::jget p "instructions")))
+                   "and no contract in its instructions"))
+    (let ((p (reality-engine-lsp::build-openai-payload
+              record (reality-engine-lsp::obj "responseFormatMode" "json-object") "nemotron-3-nano:4b-mlx" mapping)))
+      (assert-equal "json_object" (reality-engine-lsp::jget (reality-engine-lsp::jget (reality-engine-lsp::jget p "text") "format") "type")
+                    "an explicit responseFormatMode wins"))
+    (let* ((own (reality-engine-lsp::obj "format" (reality-engine-lsp::obj "type" "text")))
+           (p (reality-engine-lsp::build-openai-payload
+               record (reality-engine-lsp::obj "text" own) "nemotron-3-nano:4b-mlx" mapping)))
+      (assert-true (eq own (reality-engine-lsp::jget p "text")) "a request's own text wins"))))
+
 (defun run-tests ()
   (test-pick-order-by-id)
   (test-json-list-is-a-file-catalog)
   (test-threshold-round-trip)
+  (test-openai-route-local-default)
   (test-engine-controls-sorted)
   (test-mqtt-client-keepalive-and-reconnect)
   (uiop:symbol-call '#:reality-engine-lsp.tests '#:test-clone-space)
