@@ -1892,7 +1892,17 @@ asserting member walking sequences by id, not by name."
          (pick (reality-engine-lsp::transition-result-machine-output result)))
     (assert-true pick "both sequences assert, so there is a pick")
     (assert-equal '(1 0) (coerce (reality-engine-lsp::output-vector-vector pick) 'list)
-                  "the pick is a-seq's output (first by id), not b-seq's (first by name)")))
+                  "the pick is a-seq's output (first by id), not b-seq's (first by name)")
+    ;; The pick's metadata is exactly these three keys on every runtime, voters
+    ;; and followers alike (owner ruling on RealityEngine_Scala#248,
+    ;; 2026-12-03; SURFACE_SPEC "A combined machine output reports both where
+    ;; it came from and what it is"). The machine-output parity stage compares
+    ;; it field by field.
+    (assert-equal '("arbiter" "combinedFrom" "sources")
+                  (sort (loop for k being the hash-keys of (reality-engine-lsp::output-vector-metadata pick)
+                              collect k)
+                        #'string<)
+                  "the pick's metadata is exactly arbiter, combinedFrom and sources")))
 
 (defun test-json-list-is-a-file-catalog ()
   "RealityEngine_CI#677 (owner ruling 2026-12-02, option C): each json/list row
