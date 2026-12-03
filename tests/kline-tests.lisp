@@ -356,4 +356,18 @@
       (reality-engine-lsp::kstore-enforce-budget pe (list :store-max-bytes 0 :budget-name "isreStoreMaxBytes"))
       (assert-true (eql 0 (search "isreStoreMaxBytes reached" (first (reality-engine-lsp::kstore-cached-warnings pe))))
                    "the composition store names its own budget"))
+    ;; Opening a store reads nothing; its first use does (owner ruling
+    ;; 2026-12-02, SURFACE_SPEC "The K-line store", loading on demand).
+    (let ((again (reality-engine-lsp::open-kline-store dir)))
+      (assert-true (not (reality-engine-lsp::kstore-loaded again)) "opening a store reads none of it")
+      (assert-true (plusp (length (reality-engine-lsp::kstore-metas again)))
+                   "its first use reads it: the records are there")
+      (assert-true (reality-engine-lsp::kstore-loaded again) "and it is loaded from then on"))
+    (let ((tr (reality-engine-lsp::make-kline-tracker
+               :instance "01a218ae-9950-76ed-aded-d4cf80228cf4" :tick (lambda () 1)
+               :store (reality-engine-lsp::open-kline-store dir))))
+      (reality-engine-lsp::kline-start-capture-on-demand tr)
+      (assert-true (reality-engine-lsp::klt-capture tr) "capture on at boot reports on")
+      (assert-true (not (reality-engine-lsp::kstore-loaded (reality-engine-lsp::klt-store tr)))
+                   "and has read no part of the store"))
     (uiop:delete-directory-tree (pathname dir) :validate t)))
