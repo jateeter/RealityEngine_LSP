@@ -1947,12 +1947,13 @@ the file; nothing read from inside it."
 ;; contract in its instructions.
 (defun test-openai-route-local-default ()
   (let ((state (reality-engine-lsp::make-perception-state-from-config
-                :dimension 16 :reality-url "http://localhost:3299"
-                :localai-url "http://localhost:8000"
+                :dimension 16 :reality-url "https://localhost:3299"
+                :localai-url "https://localhost:8000"
                 :localai-machine-dir "../localAIStack/data/machines")))
     (unless (reality-engine-lsp::env-set-p "OPENAI_BASE_URL")
-      (assert-equal "http://localhost:11434/v1" (reality-engine-lsp::perception-state-openai-base-url state)
-                    "OpenAI base URL defaults to the local LLM"))
+      (assert-equal (format nil "~a/v1" (reality-engine-lsp::perception-state-ollama-base-url state))
+                    (reality-engine-lsp::perception-state-openai-base-url state)
+                    "OpenAI base URL defaults to the local LLM: Ollama's /v1"))
     (unless (reality-engine-lsp::env-set-p "OPENAI_MODEL")
       (assert-equal "nemotron-3-nano:4b-mlx" (reality-engine-lsp::perception-state-openai-model state)
                     "OpenAI model defaults to the universe model"))
