@@ -133,10 +133,15 @@
 
 (defstruct (kline-store (:conc-name kstore-))
   dir                                   ; nil: in memory
-  (segments nil)                        ; oldest first
-  (metas (make-array 0 :adjustable t :fill-pointer t))
-  (by-id (make-hash-table :test #'equal))
-  (events (make-hash-table :test #'equal))   ; id -> list of (through . raw), oldest first
+  ;; The four below are read through KSTORE-SEGMENTS, KSTORE-METAS, KSTORE-BY-ID
+  ;; and KSTORE-EVENTS, which load the store on first use (owner ruling
+  ;; 2026-12-02, SURFACE_SPEC "The K-line store", loading on demand): opening
+  ;; a store reads nothing, so a large population never holds boot.
+  (loaded nil)
+  (%segments nil)                       ; oldest first
+  (%metas (make-array 0 :adjustable t :fill-pointer t))
+  (%by-id (make-hash-table :test #'equal))
+  (%events (make-hash-table :test #'equal))  ; id -> list of (through . raw), oldest first
   (lines (make-array 0 :adjustable t :fill-pointer t))
   (appends 0)
   ;; The budget warnings as of the last budget check, export or control
@@ -167,12 +172,27 @@
     (or (and dash dot (> dot dash) (ignore-errors (parse-integer name :start (1+ dash) :end dot))) -1)))
 
 (defun open-kline-store (dir)
-  "A store under DIR, or in memory when DIR is nil."
-  (let ((store (make-kline-store :dir dir)))
+  "A store under DIR, or in memory when DIR is nil. Nothing is read until the
+store is first used."
+  (let ((store (make-kline-store :dir dir :loaded (null dir))))
     (when dir
-      (ensure-directories-exist (uiop:ensure-directory-pathname dir))
-      (kstore-load store))
+      (ensure-directories-exist (uiop:ensure-directory-pathname dir)))
     store))
+
+(defun kstore-ensure-loaded (store)
+  (unless (kstore-loaded store)
+    (setf (kstore-loaded store) t)
+    (kstore-load store))
+  store)
+
+(defun kstore-segments (store) (kstore-%segments (kstore-ensure-loaded store)))
+(defun (setf kstore-segments) (value store) (setf (kstore-%segments (kstore-ensure-loaded store)) value))
+(defun kstore-metas (store) (kstore-%metas (kstore-ensure-loaded store)))
+(defun (setf kstore-metas) (value store) (setf (kstore-%metas (kstore-ensure-loaded store)) value))
+(defun kstore-by-id (store) (kstore-%by-id (kstore-ensure-loaded store)))
+(defun (setf kstore-by-id) (value store) (setf (kstore-%by-id (kstore-ensure-loaded store)) value))
+(defun kstore-events (store) (kstore-%events (kstore-ensure-loaded store)))
+(defun (setf kstore-events) (value store) (setf (kstore-%events (kstore-ensure-loaded store)) value))
 
 (defun kstore-index-line (store raw segment offset line)
   (let* ((j (parse-json raw)) (format (jstring j "format" "")))
@@ -443,6 +463,7 @@
 
 (defstruct (kline-tracker (:conc-name klt-))
   instance store tick
+  (pending-start nil)                        ; capture on at boot, not yet started
   (capture nil) (feedback-hops 3) (store-max-bytes (* 2 1024 1024 1024))
   (longest-path 7) (fingerprint "") (last-step -1) (last-commit 0)
   (open nil) (sustain nil)
@@ -566,6 +587,7 @@
 
 (defun kline-on-step (tr step commit composed merge-batch isre osre machines fingerprint)
   "A committed step: COMPOSED is machine id -> (input . transition-result)."
+  (kline-begin-if-pending tr)
   (unless (klt-capture tr) (return-from kline-on-step))
   (setf (klt-fingerprint tr) fingerprint)
   (let ((by-name (make-hash-table :test #'equal))
@@ -636,6 +658,7 @@
   "The active lists capture starts from, read from the running MACHINES (id ->
 machine) when capture starts mid-drive and after a restore, so a path already in
 flight opens an `entry` K-line (SURFACE_SPEC \"Windows\", openings)."
+  (kline-begin-if-pending tr)
   (clrhash (klt-baseline tr))
   (clrhash (klt-current tr))
   (maphash (lambda (id m) (declare (ignore id)) (setf (gethash (machine-name m) (klt-baseline tr)) (machine-actives m)))
@@ -1317,6 +1340,7 @@ step, `repeat` counting the further identical steps."
     (nreverse lines)))
 
 (defun kline-on-reset (tr)
+  (kline-begin-if-pending tr)
   (when (klt-capture tr)
     (let ((lines (kline-close-all tr "reset")))
       (setf (klt-open tr) nil (klt-sustain tr) nil (klt-carries tr) nil)
@@ -1329,6 +1353,7 @@ step, `repeat` counting the further identical steps."
       (clrhash (klt-current tr)))))
 
 (defun kline-on-machine-removed (tr machine-name)
+  (kline-begin-if-pending tr)
   (when (klt-capture tr)
     (let* ((all-open (klt-open tr)) (all-sustain (klt-sustain tr))
            (lines (progn
@@ -1419,10 +1444,20 @@ step, `repeat` counting the further identical steps."
         (kline-persist tr (nreverse lines))
         (setf (klt-last-step tr) -1)))))
 
+(defun kline-start-capture-on-demand (tr)
+  "klineCapture on at boot (RE_KLINE_CAPTURE): capture reports on and starts, as
+KLINE-START-CAPTURE does, at the first step, reset, removal or baseline, so boot
+reads no part of the store."
+  (setf (klt-capture tr) t (klt-pending-start tr) t))
+
+(defun kline-begin-if-pending (tr)
+  (when (klt-pending-start tr) (kline-start-capture tr)))
+
 (defun kline-start-capture (tr)
   "klineCapture turned on (at boot or at runtime): capture starts afresh, first
 closing what the checkpoint holds, as at boot. Turning it off is setting
 KLT-CAPTURE to nil, which leaves the store and its checkpoint untouched."
+  (setf (klt-pending-start tr) nil)
   (setf (klt-open tr) nil (klt-sustain tr) nil (klt-ring tr) nil (klt-last-step tr) -1
         (klt-carries tr) nil (klt-baseline-set tr) nil (klt-capture tr) t)
   (clrhash (klt-chains tr))
@@ -1567,6 +1602,6 @@ value (the control's default is false until the PE half lands)."
                                                             (merge-pathnames ".reality-engine/clock/" (user-homedir-pathname))))))))))
          (tracker (make-kline-tracker :instance instance :tick tick :store (open-kline-store (and dir (namestring dir))))))
     (when capture
-      (format *error-output* "~&K-line capture on — store ~a~%" (if dir (namestring dir) "in memory"))
-      (kline-start-capture tracker))
+      (format *error-output* "~&K-line capture on — store ~a (read on demand)~%" (if dir (namestring dir) "in memory"))
+      (kline-start-capture-on-demand tracker))
     tracker))

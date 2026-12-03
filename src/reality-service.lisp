@@ -1014,8 +1014,10 @@ schema does not declare — isActive, state, wasJustMatched — which
     (boot-instance-clock state)
     (setf (reality-state-klines state)
           (make-engine-kline-tracker (state-instance-uuid state) (lambda () (clock-send state))))
-    ;; A population over budget from an earlier run warns from boot.
-    (let ((tr (reality-state-klines state))) (kstore-refresh-warnings (klt-store tr) (klt-controls tr)))
+    ;; Nothing here reads the store: it is read on demand, after the corpus has
+    ;; loaded, by the first K-line route, captured step or budget change (owner
+    ;; ruling 2026-12-02, SURFACE_SPEC "The K-line store"). Its budget warning
+    ;; reaches /api/health once it has been read.
     (dolist (machine (load-machines-from-directory machine-dir))
       (put-machine state machine))
     state))
