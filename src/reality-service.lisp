@@ -963,6 +963,51 @@ schema does not declare — isActive, state, wasJustMatched — which
   (register-compose-subscriptions state machine)
   machine)
 
+;; A query value read as a number (RealityEngine_CI#674): the whole string must
+;; be a decimal number, read without reader evaluation, and finite. Anything
+;; else is NIL, so the route answers 400 and changes nothing.
+(defun parse-finite-number (text)
+  (let ((n (length text)) (i 0) (digits 0))
+    (labels ((peek () (and (< i n) (char text i)))
+             (digits ()
+               (loop while (and (peek) (digit-char-p (peek)))
+                     do (incf i) (incf digits))))
+      (when (member (peek) '(#\+ #\-)) (incf i))
+      (digits)
+      (when (eql (peek) #\.) (incf i) (digits))
+      (when (zerop digits) (return-from parse-finite-number nil))
+      (when (member (peek) '(#\e #\E))
+        (incf i)
+        (when (member (peek) '(#\+ #\-)) (incf i))
+        (let ((start i))
+          (loop while (and (peek) (digit-char-p (peek))) do (incf i))
+          (when (= start i) (return-from parse-finite-number nil))))
+      (unless (= i n) (return-from parse-finite-number nil))
+      (let ((value (handler-case
+                       (let ((*read-eval* nil)
+                             (*read-default-float-format* 'double-float))
+                         ;; "1." reads as an integer in CL; every value is
+                         ;; coerced below.
+                         (read-from-string (substitute #\d #\E (substitute #\d #\e text))))
+                     (error () nil))))
+        (and (realp value)
+             (let ((d (coerce value 'double-float)))
+               (unless (or (sb-ext:float-infinity-p d) (sb-ext:float-nan-p d)) d)))))))
+
+;; GET /api/config (SURFACE_SPEC.md): matchThreshold is the state's value,
+;; which PUT /api/config/threshold writes, never a constant.
+(defun config-object (state)
+  (obj "eventDimension" (reality-state-dimension state)
+       "matchThreshold" (reality-state-match-threshold state)
+       "qdrantUrl" (reality-state-qdrant-url state)
+       "collectionName" (reality-state-collection-name state)))
+
+;; THRESHOLD is a parsed number, or NIL for "no parameter": nothing changes.
+(defun write-match-threshold (state threshold)
+  (when threshold
+    (setf (reality-state-match-threshold state) threshold))
+  (obj "success" t "threshold" (reality-state-match-threshold state)))
+
 (defun make-reality-state-from-config (&key machine-dir dimension)
   (let ((state
           (make-reality-state
@@ -983,7 +1028,11 @@ schema does not declare — isActive, state, wasJustMatched — which
            :vector-store (make-hash-table :test #'equal)
            :sequences (make-hash-table :test #'equal)
            :qdrant-url (env "QDRANT_URL" "http://localhost:4333")
-           :collection-name (env "QDRANT_REALITY_COLLECTION" "reality-events")
+           :collection-name (env "COLLECTION_NAME"
+                                 ;; The other engines read COLLECTION_NAME
+                                 ;; (SURFACE_SPEC.md § GET /api/config); this
+                                 ;; engine's own older name stays a fallback.
+                                 (env "QDRANT_REALITY_COLLECTION" "reality-events"))
            :started-at (now-ms)
            :event-bus-subscriptions (make-hash-table :test #'equal)
            :latched-event-bits (make-hash-table :test #'equal)
@@ -3409,10 +3458,7 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
      (make-route "GET" "/api/config" (lambda (_ body query)
                                        (declare (ignore _ body query))
                                        (state-json (lambda (state)
-                                                     (obj "eventDimension" (reality-state-dimension state)
-                                                          "matchThreshold" 0.5d0
-                                                          "qdrantUrl" (reality-state-qdrant-url state)
-                                                          "collectionName" (reality-state-collection-name state))))))
+                                                     (config-object state)))))
      ;; Read-only downward (SURFACE_SPEC, "PUT /api/config/dimension is read-only
      ;; downward"; RealityEngine_CI#425).
      ;;
@@ -3470,14 +3516,20 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
                                  (if (and (consp result) (eq (first result) :refused))
                                      (error-response (second result) (third result))
                                      (json-response result)))))))))
+     ;; SURFACE_SPEC.md § PUT /api/config/threshold (RealityEngine_CI#674,
+     ;; RealityEngine_LSP#176). A missing parameter changes nothing and answers
+     ;; the current value; a value that is not wholly a finite number is a 400
+     ;; and changes nothing. It stored 0.5 for both, and read the value with
+     ;; READ-FROM-STRING, which also evaluates reader syntax.
      (make-route "PUT" "/api/config/threshold" (lambda (_ body query)
                                                  (declare (ignore _ body))
-                                                 (state-json (lambda (state)
-                                                               (let ((threshold (or (ignore-errors
-                                                                                     (read-from-string (or (gethash "threshold" query) "")))
-                                                                                    0.5d0)))
-                                                                 (setf (reality-state-match-threshold state) threshold)
-                                                                 (obj "success" t "threshold" threshold))))))
+                                                 (let* ((raw (gethash "threshold" query))
+                                                        (given (and raw (plusp (length raw))))
+                                                        (threshold (and given (parse-finite-number raw))))
+                                                   (if (and given (null threshold))
+                                                       (error-response "threshold must be a number" 400)
+                                                       (state-json (lambda (state)
+                                                                     (write-match-threshold state threshold)))))))
      ;; ── Vectors ──────────────────────────────────────────────────────────────
      (make-route "POST" "/api/vectors/search" (lambda (_ body query)
                                                (declare (ignore _ query))

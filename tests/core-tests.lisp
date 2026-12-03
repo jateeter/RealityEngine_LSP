@@ -1920,9 +1920,31 @@ the file; nothing read from inside it."
                            "semantics by path key")))
       (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
 
+;; SURFACE_SPEC.md § PUT /api/config/threshold and § GET /api/config
+;; (RealityEngine_CI#674, RealityEngine_LSP#176): the write takes effect, GET
+;; reports it, no parameter changes nothing, and a non-number is refused.
+(defun test-threshold-round-trip ()
+  (dolist (good '(("0.7" . 0.7d0) ("1" . 1d0) ("-0.25" . -0.25d0) ("1e-3" . 1d-3) ("1." . 1d0)))
+    (assert-equal (cdr good) (reality-engine-lsp::parse-finite-number (car good))
+                  (format nil "~s parses as a number" (car good))))
+  (dolist (bad '("high" "0.7abc" "nan" "inf" "" " 0.7" "0.7 " "1e999" "#.(+ 1 2)" "1/2" "." "e3"))
+    (assert-true (null (reality-engine-lsp::parse-finite-number bad))
+                 (format nil "~s is refused" bad)))
+  (let ((state (make-test-state 8)))
+    (setf (reality-engine-lsp::reality-state-match-threshold state) 0.5d0)
+    (assert-equal 0.7d0 (reality-engine-lsp::jget (reality-engine-lsp::write-match-threshold state 0.7d0) "threshold")
+                  "PUT answers the stored value")
+    (assert-equal 0.7d0 (reality-engine-lsp::jget (reality-engine-lsp::config-object state) "matchThreshold")
+                  "GET /api/config reports the written threshold")
+    (assert-equal 0.7d0 (reality-engine-lsp::jget (reality-engine-lsp::write-match-threshold state nil) "threshold")
+                  "no parameter answers the current value")
+    (assert-equal 0.7d0 (reality-engine-lsp::reality-state-match-threshold state)
+                  "no parameter changes nothing")))
+
 (defun run-tests ()
   (test-pick-order-by-id)
   (test-json-list-is-a-file-catalog)
+  (test-threshold-round-trip)
   (test-engine-controls-sorted)
   (test-mqtt-client-keepalive-and-reconnect)
   (uiop:symbol-call '#:reality-engine-lsp.tests '#:test-clone-space)
