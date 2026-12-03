@@ -1894,8 +1894,35 @@ asserting member walking sequences by id, not by name."
     (assert-equal '(1 0) (coerce (reality-engine-lsp::output-vector-vector pick) 'list)
                   "the pick is a-seq's output (first by id), not b-seq's (first by name)")))
 
+(defun test-json-list-is-a-file-catalog ()
+  "RealityEngine_CI#677 (owner ruling 2026-12-02, option C): each json/list row
+carries filename and relFile, and the semantics fields when the manifest has
+the file; nothing read from inside it."
+  (let* ((dir (uiop:ensure-directory-pathname
+               (uiop:run-program "mktemp -d /tmp/re-lsp-677-XXXXXX" :output '(:string :stripped t))))
+         (sub (merge-pathnames "domains/agriculture/" dir)))
+    (unwind-protect
+         (progn
+           (ensure-directories-exist sub)
+           (with-open-file (s (merge-pathnames "AGX001_probe.json" sub) :direction :output)
+             (write-string "{\"machine\":{\"name\":\"Probe\",\"inputSequences\":[]}}" s))
+           (let* ((semantics (reality-engine-lsp::obj "agriculture/AGX001_probe"
+                                                      (reality-engine-lsp::obj "iri" "urn:probe" "sha256" "abc")))
+                  (rows (reality-engine-lsp::machine-json-list-rows dir semantics))
+                  (row (first rows)))
+             (assert-equal 1 (length rows) "one row for the one file")
+             (assert-equal '("filename" "relFile" "semanticsHash" "semanticsIri")
+                           (sort (loop for k being the hash-keys of row collect k) #'string<)
+                           "only the catalog keys")
+             (assert-equal "domains/agriculture/AGX001_probe.json" (reality-engine-lsp::jget row "relFile")
+                           "relFile is path-aware")
+             (assert-equal "urn:probe" (reality-engine-lsp::jget row "semanticsIri")
+                           "semantics by path key")))
+      (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
+
 (defun run-tests ()
   (test-pick-order-by-id)
+  (test-json-list-is-a-file-catalog)
   (test-engine-controls-sorted)
   (test-mqtt-client-keepalive-and-reconnect)
   (uiop:symbol-call '#:reality-engine-lsp.tests '#:test-clone-space)
