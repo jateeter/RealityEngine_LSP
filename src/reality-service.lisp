@@ -4360,10 +4360,10 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
      ;; /api/klines/:id, which would otherwise take "open" and "stats" as ids.
      (make-route "GET" "/api/klines/open" (lambda (_ body query)
                                             (declare (ignore _ body query))
-                                            (json-response (actor-ask actor (lambda (state) (kline-open-json (reality-state-klines state)))))))
+                                            (json-response (actor-ask actor (lambda (state) (progn (kline-begin-if-pending (reality-state-klines state)) (kline-open-json (reality-state-klines state))))))))
      (make-route "GET" "/api/klines/stats" (lambda (_ body query)
                                              (declare (ignore _ body query))
-                                             (json-response (actor-ask actor (lambda (state) (kline-stats (reality-state-klines state)))))))
+                                             (json-response (actor-ask actor (lambda (state) (progn (kline-begin-if-pending (reality-state-klines state)) (kline-stats (reality-state-klines state))))))))
      ;; ── Runtime snapshots (RealityEngine_CI#287; SURFACE_SPEC "Routes") ──
      (make-route "POST" "/api/runtime/snapshot"
                  (lambda (_ body query)
@@ -4429,12 +4429,13 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
                           (machines (coerce (or (jget body "machines") #()) 'list))
                           (since (let ((v (jget body "since"))) (if (numberp v) (truncate v) 0))))
                      (text-response (actor-ask actor (lambda (state)
+                                                       (kline-begin-if-pending (reality-state-klines state))
                                                        (kline-export (reality-state-klines state) outcomes since machines)))
                                     200 "application/x-ndjson"))))
      (make-route "GET" "/api/klines/:id" (lambda (params body query)
                                            (declare (ignore body query))
                                            (let* ((id (hunchentoot:url-decode (gethash "id" params)))
-                                                  (rec (actor-ask actor (lambda (state) (kline-get (reality-state-klines state) id)))))
+                                                  (rec (actor-ask actor (lambda (state) (progn (kline-begin-if-pending (reality-state-klines state)) (kline-get (reality-state-klines state) id))))))
                                              (if rec
                                                  (json-response rec)
                                                  (error-response (format nil "no K-line ~a" id) 404)))))
@@ -4451,6 +4452,7 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
                        (if (or (null since) (null limit))
                            (error-response "since and limit are non-negative integers" 400)
                            (json-response (actor-ask actor (lambda (state)
+                                                             (kline-begin-if-pending (reality-state-klines state))
                                                              (kline-list (reality-state-klines state) (q "outcome") (q "machine")
                                                                          (q "sequence") since limit
                                                                          :kind (q "kind") :open-reason (q "openReason")
