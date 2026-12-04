@@ -109,6 +109,11 @@
   ;; machine id, ((digest . machine) ...) in arrival order, and the swaps the
   ;; next committed step reports.
   (prepared (make-hash-table :test #'equal))
+  ;; Each machine's notification cell (#972): read once from
+  ;; <machine-dir>/../domains/mutation-bus-allocation.json; :none without it.
+  (notification-band nil)
+  (notification-cells (make-hash-table :test #'equal))
+  (notification-used (make-hash-table))
   (pending-redeployed nil)
   (redeployed-at-step nil)
   (redeployed-step -2)
@@ -971,7 +976,73 @@ schema does not declare — isActive, state, wasJustMatched — which
         (setf (jget doc "metadata") trimmed)))
     doc))
 
+(defun notification-band (state)
+  "(offset . length) of the notification band, loading the allocation once;
+NIL without one (SURFACE_SPEC \"Re-deployment\", #972)."
+  (let ((band (reality-state-notification-band state)))
+    (when (null band)
+      (setf band :none)
+      (handler-case
+          (let* ((dir (uiop:ensure-directory-pathname (reality-state-machine-dir state)))
+                 (file (uiop:merge-pathnames* "../domains/mutation-bus-allocation.json" dir)))
+            (when (probe-file file)
+              (let* ((alloc (parse-json (safe-read-file file)))
+                     (b (jget alloc "band")))
+                (setf band (cons (truncate (jnumber b "offset" -1)) (truncate (jnumber b "length" 0))))
+                (when (jobject-p (jget alloc "cells"))
+                  (maphash (lambda (name cell)
+                             (setf (gethash name (reality-state-notification-cells state)) (truncate cell)
+                                   (gethash (truncate cell) (reality-state-notification-used state)) t))
+                           (jget alloc "cells")))
+                (format *error-output* "~&Reality Engine notification cells — ~d allocated~%"
+                        (hash-table-count (reality-state-notification-cells state))))))
+        (error (e)
+          (setf band :none)
+          (format *error-output* "~&Reality Engine notification cells — allocation unreadable, none added: ~a~%" e)))
+      (setf (reality-state-notification-band state) band))
+    (and (consp band) (>= (car band) 0) band)))
+
+(defun add-notification (state machine)
+  "Add MACHINE's notification edge and its clearer CES, R = a -> !a, from the
+corpus allocation (owner, 2026-12-04; #972). A machine that declares its own
+notification edge, or a clone, gets nothing. Never in the declared form."
+  (let ((band (notification-band state)))
+    (when (and band (not (machine-clone-of machine)) (not (machine-notification-bus machine)))
+      (let* ((name (machine-name machine))
+             (cell (or (gethash name (reality-state-notification-cells state))
+                       (loop for c from (car band) below (+ (car band) (cdr band))
+                             unless (gethash c (reality-state-notification-used state))
+                               do (setf (gethash name (reality-state-notification-cells state)) c
+                                        (gethash c (reality-state-notification-used state)) t)
+                                  (return c)))))
+        (when cell
+          (let* ((bus (format nil "mutation/~a" name))
+                 (region (obj "offset" cell "length" 1))
+                 (edge (obj "id" bus "type" "mutation-bus" "role" "notification"
+                            "busInputRegion" region "busOutputRegion" (obj "offset" cell "length" 1)
+                            "synthesized" t))
+                 (metadata (or (machine-metadata machine) (obj)))
+                 (clearer (parse-sequence
+                           (obj "id" "mutation-notify-clear" "name" "R = a -> !a" "bus" bus
+                                "metadata" (obj "synthesized" t)
+                                "events" (vectorize
+                                          (list (obj "id" "mutation-notify-a" "isInitial" t
+                                                     "elements" (vectorize (list (obj "value" 1 "threshold" 0.5)))
+                                                     "outputEvents" (vectorize
+                                                                     (list (obj "id" "mutation-notify-not-a"
+                                                                                "vector" (vectorize (list 0)))))))))
+                           (machine-match-algorithm machine))))
+            (unless (machine-buses machine) (setf (machine-buses machine) (make-hash-table :test #'equal)))
+            (setf (gethash bus (machine-buses machine))
+                  (cons (make-region :offset cell :length 1) (make-region :offset cell :length 1))
+                  (machine-notification-bus machine) bus
+                  (jget metadata "interconnections")
+                  (vectorize (append (jarray-list (or (jget metadata "interconnections") (arr))) (list edge)))
+                  (machine-metadata machine) metadata
+                  (gethash "mutation-notify-clear" (machine-sequences machine)) clearer)))))))
+
 (defun put-machine (state machine)
+  (add-notification state machine)
   (unregister-compose-subscriptions state (machine-id machine))
   (setf (gethash (machine-id machine) (reality-state-machines state)) machine)
   (incf (reality-state-mapping-version state))
@@ -3468,6 +3539,8 @@ off the step path, held under its digest."
                        ((null (machine-mapping next))
                         (list :respond 400 (obj "error" "a re-deployed machine needs a perceptualMapping")))
                        (t
+                        ;; The same notification cell as the live machine: the name is unchanged.
+                        (add-notification state next)
                         (let ((digest (declared-digest next))
                               (held (gethash id (reality-state-prepared state))))
                           (unless (assoc digest held :test #'string=)
