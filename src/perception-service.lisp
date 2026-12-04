@@ -3515,7 +3515,11 @@ startup — the PE still serves HTTP signals as a pure REST engine."
   (let ((file (concatenate 'string (starter-secrets-dir) name)))
     (if (probe-file file) (string-trim '(#\Space #\Newline #\Return #\Tab) (safe-read-file file)) "")))
 
-(defun starter-lifecycle-url () (string-right-trim "/" (or (env "LIFECYCLE_URL" nil) "")))
+(defun starter-lifecycle-url ()
+  "LIFECYCLE_URL, else the address startUniverse.sh --assets writes beside the
+keys (lifecycle-starter.url), read at use: the stack starts after the PEs."
+  (let ((v (env "LIFECYCLE_URL" nil)))
+    (string-right-trim "/" (if (and v (plusp (length v))) v (starter-key "lifecycle-starter.url")))))
 
 (defun starter-re-instance (st)
   (or (starter-instance-uuid st)
