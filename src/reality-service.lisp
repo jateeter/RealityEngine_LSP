@@ -400,20 +400,28 @@ is issued. Returns (values lamport commit)."
   (format *error-output* "~&K-line capture stopped: ~a~%" condition)
   (setf (klt-capture (reality-state-klines state)) nil))
 
+(defun refresh-corpus-fingerprint (state)
+  "The resident corpus fingerprint, recomputed when the mapping version moves.
+Every step reports it, whatever K-line capture says (RealityEngine_CI#972)."
+  (unless (eql (reality-state-kline-fingerprint-version state) (reality-state-mapping-version state))
+    (let ((tracker (reality-state-klines state))
+          (pairs nil))
+      (maphash (lambda (_ m)
+                 (declare (ignore _))
+                 (push (cons (machine-name m) (or (machine-declared m) (obj "name" (machine-name m)))) pairs))
+               (reality-state-machines state))
+      (setf (reality-state-kline-fingerprint state) (corpus-fingerprint pairs)
+            (reality-state-kline-fingerprint-version state) (reality-state-mapping-version state))
+      (when tracker
+        (setf (klt-longest-path tracker) (kline-longest-path (reality-state-machines state)))))))
+
 (defun capture-klines (state step commit composed merge-batch isre osre)
+  (handler-case (refresh-corpus-fingerprint state)
+    (error (e) (kline-failed state e)))
   (let ((tracker (reality-state-klines state)))
     (when (and tracker (klt-capture tracker) composed)
       (handler-case
           (progn
-            (unless (eql (reality-state-kline-fingerprint-version state) (reality-state-mapping-version state))
-              (let (pairs)
-                (maphash (lambda (_ m)
-                           (declare (ignore _))
-                           (push (cons (machine-name m) (or (machine-declared m) (obj "name" (machine-name m)))) pairs))
-                         (reality-state-machines state))
-                (setf (reality-state-kline-fingerprint state) (corpus-fingerprint pairs)
-                      (klt-longest-path tracker) (kline-longest-path (reality-state-machines state))
-                      (reality-state-kline-fingerprint-version state) (reality-state-mapping-version state))))
             (kline-on-step tracker step commit composed merge-batch isre osre
                            (reality-state-machines state) (reality-state-kline-fingerprint state)))
         (error (e) (kline-failed state e))))))
@@ -2010,9 +2018,16 @@ of CESs that completed."
                    ;; cannot order a batch the same way on each
                    ;; (RealityEngine_CI#374).
                    "machineName" (jstring contribution "machineName" "")
+                   ;; The transformation the fold applied, so a PE folds without
+                   ;; a copy of the machine catalog (SURFACE_SPEC "What each
+                   ;; entry reports about its fold"; RealityEngine_CI#972).
+                   "outputMergeTransformation" (output-merge-name (machine-output-merge-transformation machine))
                    "sequenceIds" (jget contribution "sequenceIds")
                    "values" (vectorize values)
-                   "provenance" (jget contribution "provenance"))))
+                   "provenance" (jget contribution "provenance")
+                   ;; Filled from the K-line tracker when the step is stamped
+                   ;; (STAMP-STEP-CLOCK); empty with capture off.
+                   "klines" (vectorize nil))))
     (when governance
       (setf (jget out "governance") governance))
     (when deprecation
@@ -2880,11 +2895,43 @@ the first since boot) and its number (-1 before the first since boot or reset)."
 
 (defun stamp-step-clock (state step)
   "Put the committed step's clock in its reply, so a PE can key what it records
-by the RE's (instance, commit) (SURFACE_SPEC \"Identity, clock and parity\")."
+by the RE's (instance, commit) (SURFACE_SPEC \"Identity, clock and parity\"),
+and beside it what the step reports about its corpus, its K-lines and what was
+re-deployed before it (SURFACE_SPEC 1.3.0; RealityEngine_CI#972)."
   (let ((committed (last-commit state)))
     (setf (jget step "clock")
           (lamport-tick-json state (car committed) (cdr committed) (jnumber step "stepNumber" 0)))
+    (stamp-step-facts state step)
     step))
+
+(defun stamp-step-facts (state step)
+  (let* ((tracker (reality-state-klines state))
+         (capture (and tracker (klt-capture tracker)))
+         (delta (and capture (klt-delta tracker)
+                     (eql (first (klt-delta tracker)) (jnumber step "stepNumber" -1))
+                     (klt-delta tracker)))
+         (asserted (and delta (fifth delta))))
+    (setf (jget step "corpus") (obj "algorithm" "sha256/resident-declared-v1"
+                                    "fingerprint" (or (reality-state-kline-fingerprint state) ""))
+          (jget step "klines") (if capture
+                                   (obj "opened" (vectorize (second delta))
+                                        "closed" (vectorize (third delta))
+                                        "sustainEnded" (vectorize (fourth delta)))
+                                   +json-null+)
+          (jget step "redeployed") (vectorize nil))
+    (let ((batch (jget step "mergeBatch")))
+      (when (vectorp batch)
+        (loop for op across batch
+              when (hash-table-p op)
+                do (let ((ids nil)
+                         (machine (jstring op "machineName" "")))
+                     (when asserted
+                       (let ((sids (jget op "sequenceIds")))
+                         (when (vectorp sids)
+                           (loop for sid across sids
+                                 for id = (gethash (list machine sid) asserted)
+                                 when id do (pushnew id ids :test #'string=)))))
+                     (setf (jget op "klines") (vectorize (sort ids #'octets<)))))))))
 
 (defun machine-graph-json (state)
   (let (nodes edges)

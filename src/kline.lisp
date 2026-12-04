@@ -467,6 +467,11 @@ store is first used."
   (capture nil) (feedback-hops 3) (store-max-bytes (* 2 1024 1024 1024))
   (longest-path 7) (fingerprint "") (last-step -1) (last-commit 0)
   (open nil) (sustain nil)
+  ;; The last captured step's K-line delta, for the step response (SURFACE_SPEC
+  ;; "The step's K-line delta"; RealityEngine_CI#972): (step opened closed
+  ;; sustain-ended asserted), the lists in record order, ASSERTED the step's
+  ;; (machine sequence) -> id table. NIL until a step is captured.
+  (delta nil)
   (max-span 256)                             ; klineMaxSpan, applied at open
   (flow-capture nil)                         ; klineFlowCapture: new flow K-lines open
   (quiet-steps 3)                            ; klineQuietSteps
@@ -1046,14 +1051,16 @@ flight opens an `entry` K-line (SURFACE_SPEC \"Windows\", openings)."
                                          ((/= (getf a :open-step) (getf b :open-step)) (< (getf a :open-step) (getf b :open-step)))
                                          ((/= (getf a :rank) (getf b :rank)) (< (getf a :rank) (getf b :rank)))
                                          (t (octets< (getf a :activator) (getf b :activator)))))))
-      (let ((lines nil) (ticked nil))
+      (let ((lines nil) (ticked nil) (delta-opened nil) (delta-closed nil) (delta-sustain-ended nil))
         (dolist (touch touches)
           (push touch ticked)
           (if (getf touch :sustain-end)
-              (push (obj "format" "re-kline-event/1" "kline" (getf touch :sustain-end) "event" "sustain-end"
-                         "through" (getf touch :through)
-                         "at" (kl-stamp tr (funcall (klt-tick tr)) step commit))
-                    lines)
+              (progn
+                (push (obj "format" "re-kline-event/1" "kline" (getf touch :sustain-end) "event" "sustain-end"
+                           "through" (getf touch :through)
+                           "at" (kl-stamp tr (funcall (klt-tick tr)) step commit))
+                      lines)
+                (push (getf touch :sustain-end) delta-sustain-ended))
               (let ((k (getf touch :open)))
                 (when (getf touch :flow)
                   ;; A flow K-line: no chain, and its machine's episodes that opened
@@ -1090,6 +1097,15 @@ flight opens an `entry` K-line (SURFACE_SPEC \"Windows\", openings)."
                                                :ces (list (list (klo-machine k) (klo-sequence k)))
                                                :machines (list (klo-machine k)))))))
                   (setf (gethash (klo-id k) (klt-member-of tr)) (klo-chain k)))
+                (when (getf touch :new)
+                  (push (obj "id" (klo-id k)
+                             "focal" (obj "machine" (klo-machine k)
+                                          "sequence" (if (string= (klo-kind k) "flow") +json-null+ (klo-sequence k)))
+                             "open" (obj "step" step "reason" (klo-reason k))
+                             "chain" (klo-chain k)
+                             "continues" (if (plusp (length (klo-continues k))) (klo-continues k) +json-null+)
+                             "fedBy" (vectorize (klo-fed-by k)))
+                        delta-opened))
                 (dotimes (i (getf touch :milestones)) (funcall (klt-tick tr)))
                 ;; The pair of this step, projected onto the focal machine (a shutdown record).
                 (setf (klo-focal-pairs k)
@@ -1118,6 +1134,11 @@ flight opens an `entry` K-line (SURFACE_SPEC \"Windows\", openings)."
                     (push (kline-record tr k (getf touch :outcome) +json-null+ close (or (getf touch :difference) +json-null+)
                                         subsumed-by (or (getf touch :through) step) t)
                           lines)
+                    (push (obj "id" (klo-id k) "outcome" (getf touch :outcome) "reason" +json-null+
+                               "close" (obj "step" step)
+                               "difference" (or (getf touch :difference) +json-null+)
+                               "subsumedBy" (if (and subsumed-by (string/= subsumed-by "")) subsumed-by +json-null+))
+                          delta-closed)
                     (let ((carry (getf touch :carry)))
                       (when carry
                         (setf (getf carry :continues) (klo-id k))
@@ -1132,6 +1153,8 @@ flight opens an `entry` K-line (SURFACE_SPEC \"Windows\", openings)."
         (dolist (s (klt-sustain tr))
           (when (and (= (kls-through s) step) (string/= (kls-id s) ""))
             (setf (gethash (list (kls-machine s) (kls-sequence s)) (kst-asserted rec)) (kls-id s))))
+        (setf (klt-delta tr) (list step (nreverse delta-opened) (nreverse delta-closed)
+                                   (nreverse delta-sustain-ended) (kst-asserted rec)))
         (setf (klt-open tr)
               (append (remove-if-not (lambda (k) (gethash k still-open)) (klt-open tr))
                       (loop for touch in touches
