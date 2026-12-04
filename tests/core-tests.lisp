@@ -2877,18 +2877,9 @@ the file; nothing read from inside it."
       (assert-equal :catalog-cold reason
                     "a drop against a cold catalog reports :catalog-cold"))
 
-    ;; A successful refresh warms the catalog even when the RE holds no
-    ;; machines — "loaded and empty" is not "never loaded".
-    (bt:with-lock-held ((reality-engine-lsp::perception-state-machine-catalog-lock state))
-      (setf (reality-engine-lsp::perception-state-machine-catalog-refreshed-at state)
-            (reality-engine-lsp::now-ms)))
-    (assert-true (not (reality-engine-lsp::machine-catalog-cold-p state))
-                 "a catalog that loaded zero machines is warm, not cold")
-    (multiple-value-bind (record reason)
-        (reality-engine-lsp::record-dispatch-envelope state operation)
-      (assert-true (not record) "an absent machine still drops")
-      (assert-equal :no-dispatch reason
-                    "a drop against a warm catalog reports :no-dispatch"))
+    ;; Since option A (#972) the cache is filled on demand: the RE above does
+    ;; not answer, so the fill failed and the drop says nothing about the
+    ;; machine (:catalog-cold). A machine the cache holds is resolved below.
 
     ;; A machine present but declaring no agent/trigger is a genuine
     ;; no-binding decision, not a cold-catalog drop.
@@ -2896,7 +2887,10 @@ the file; nothing read from inside it."
       (setf (gethash "machine-cold"
                      (reality-engine-lsp::perception-state-machine-catalog state))
             (reality-engine-lsp::obj "id" "machine-cold"
-                                     "metadata" (reality-engine-lsp::obj))))
+                                     "metadata" (reality-engine-lsp::obj))
+            ;; as a fill records it
+            (reality-engine-lsp::perception-state-machine-catalog-refreshed-at state)
+            (reality-engine-lsp::now-ms)))
     (multiple-value-bind (record reason)
         (reality-engine-lsp::record-dispatch-envelope state operation)
       (assert-true (not record) "a machine with no binding drops")
