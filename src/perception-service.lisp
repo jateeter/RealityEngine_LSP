@@ -190,6 +190,9 @@ the whole set sorted by key, per the contract."
   ;; MACHINE-CATALOG is the on-demand binding cache since option A (#972);
   ;; the fingerprint it was filled under.
   (binding-cache-fingerprint nil)
+  ;; The machines' mutation Sources by machine name (SURFACE_SPEC
+  ;; "Re-deployment", #972).
+  (mutation-sources (make-hash-table :test #'equal))
   catalog-cold-warned-p
   dispatch-ledger dispatch-ledger-limit
   ;; localAI/MCP invocation ledger (RealityEngine_Machines#152). Mirrors the
@@ -1048,6 +1051,78 @@ NIL when the RE does not hold it."
               (values machine nil))
             (values nil nil)))
     (error () (values nil t))))
+
+(defstruct mutation-source id machine-id cell (queue nil) (presenting nil) (swaps-refused 0))
+
+(defun re-refusal-status (answer)
+  "The status a refusal the RE answered names (the client reads bodies)."
+  (let ((e (or (jstring answer "error" nil) "")))
+    (cond ((string= e "Machine not found") 404)
+          ((or (eql 0 (search "a clone" e)) (eql 0 (search "no prepared form" e))) 409)
+          ((or (search "not disjoint" e) (search "keeps the machine's name" e)) 422)
+          (t 400))))
+
+(defun accept-mutation (state key body)
+  "POST /api/machines/:id/mutation: the RE names the machine and its
+notification cell, then prepares the mutation (the body, unread); the
+machine's Source queues the digest and announces it at the next step."
+  (let* ((seg (path-segment (hunchentoot:url-decode key)))
+         (url (perception-state-reality-url state))
+         (named (handler-case (http-get-json (format nil "~a/api/machines/~a/prepared" url seg))
+                  (error (e) (return-from accept-mutation (list 502 (obj "error" (princ-to-string e))))))))
+    (unless (jstring named "machine" nil)
+      (return-from accept-mutation (list 404 (obj "error" "Machine not found"))))
+    (let ((cell (jget named "notificationCell")))
+      (unless (numberp cell)
+        (return-from accept-mutation (list 409 (obj "error" "machine declares no notification cell"))))
+      (let* ((answer (handler-case (http-post-json (format nil "~a/api/machines/~a/prepare" url seg) body)
+                       (error (e) (return-from accept-mutation (list 502 (obj "error" (princ-to-string e)))))))
+             (digest (jstring answer "digest" nil))
+             (name (jstring named "machine" "")))
+        (if (null digest)
+            (list (re-refusal-status answer) answer)
+            (let ((src (or (gethash name (perception-state-mutation-sources state))
+                           (setf (gethash name (perception-state-mutation-sources state))
+                                 (make-mutation-source :id (format nil "mutation-~a" (subseq (sha256-hex name) 0 16)))))))
+              (setf (mutation-source-machine-id src) (jstring named "id" "")
+                    (mutation-source-cell src) (truncate cell)
+                    (mutation-source-queue src) (append (mutation-source-queue src) (list digest)))
+              (list 202 (obj "success" t "machine" name "digest" digest "source" (mutation-source-id src)))))))))
+
+(defun inject-mutations (state)
+  "Once per push, after the RE answered step k and before ISRE(k+1) is
+presented: a Source that presented in that step withdraws; each Source with
+prepared digests asks for the swaps in acceptance order, drops its machine's
+binding cache entry, and presents 1.0 on its cell in the next ISRE. It never
+writes 0.0: the machine's clearer ends the notice (#972)."
+  (let ((sources (perception-engine-sources (perception-state-engine state))))
+    (maphash
+     (lambda (name src)
+       (when (mutation-source-presenting src)
+         (remhash (mutation-source-id src) sources)
+         (setf (mutation-source-presenting src) nil))
+       (when (mutation-source-queue src)
+         (let ((swapped nil) (refused 0))
+           (dolist (digest (mutation-source-queue src))
+             (let ((answer (ignore-errors
+                            (http-post-json (format nil "~a/api/machines/~a/swap" (perception-state-reality-url state)
+                                                    (path-segment name))
+                                            (obj "digest" digest)))))
+               (if (and answer (eq (jget answer "success") t)) (setf swapped t) (incf refused))))
+           (setf (mutation-source-queue src) nil)
+           (incf (mutation-source-swaps-refused src) refused)
+           (when swapped
+             (bt:with-lock-held ((perception-state-machine-catalog-lock state))
+               (remhash (mutation-source-machine-id src) (perception-state-machine-catalog state)))
+             (let ((source (source-from-json
+                            (obj "id" (mutation-source-id src) "type" "sensor" "name" (format nil "mutation: ~a" name)
+                                 "sensorId" (mutation-source-id src)
+                                 "region" (obj "offset" (mutation-source-cell src) "length" 1)
+                                 "lastValue" (vectorize (list 1)) "lastUpdated" (now-ms) "ttlMs" 86400000
+                                 "origin" "mutation" "active" t))))
+               (setf (gethash (mutation-source-id src) sources) source
+                     (mutation-source-presenting src) t))))))
+     (perception-state-mutation-sources state))))
 
 (defun observe-corpus (state step)
   "Drop the whole binding cache when the step's corpus fingerprint moves: a
@@ -2522,6 +2597,8 @@ minted per runtime, so id order would differ between runtimes
           ;; The OSRE cells this push produced, read before the reply is
           ;; narrowed (section 4.4b).
           (observe-corpus state step)
+          ;; Step k has committed: the mutation Sources inject here (#972).
+          (inject-mutations state)
           (setf (perception-engine-osre-fold engine) (osre-fold-cells state step))
           ;; Advance playback once per push, after the vector was assembled and
           ;; sent. This also increments global-step. Cursors used to advance
@@ -3059,6 +3136,11 @@ running loop, starts one timer, and returns the interval it runs at."
                                                              (lambda (state)
                                                                (source-contention-json
                                                                 (perception-state-engine state)))))))
+   (make-route "POST" "/api/machines/:id/mutation" (lambda (params body query)
+                                                     (declare (ignore query))
+                                                     (destructuring-bind (status answer)
+                                                         (actor-ask actor (lambda (state) (accept-mutation state (gethash "id" params) body)))
+                                                       (json-response answer status))))
    (make-route "DELETE" "/api/sources/:id" (lambda (params body query)
                                             (declare (ignore body query))
                                             (json-response

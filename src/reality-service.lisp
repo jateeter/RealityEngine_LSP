@@ -3484,7 +3484,11 @@ off the step path, held under its digest."
          (live (and id (gethash id (reality-state-machines state)))))
     (if (null live)
         (list :respond 404 (obj "error" "Machine not found"))
-        (list :respond 200 (obj "machine" (machine-name live) "live" (declared-digest live)
+        (list :respond 200 (obj "machine" (machine-name live) "id" id
+                                "notificationCell" (let ((r (and (machine-notification-bus live) (machine-buses live)
+                                                                 (gethash (machine-notification-bus live) (machine-buses live)))))
+                                                     (if r (region-offset (car r)) +json-null+))
+                                "live" (declared-digest live)
                                 "prepared" (vectorize (mapcar #'car (gethash id (reality-state-prepared state)))))))))
 
 (defun declared-sequence-forms (machine)
