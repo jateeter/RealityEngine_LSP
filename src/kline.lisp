@@ -1391,6 +1391,31 @@ step, `repeat` counting the further identical steps."
       (remhash machine-name (klt-current tr))
       (kline-persist tr lines))))
 
+(defun kline-on-machine-redeployed (tr machine-name changed removed)
+  "A re-deployment swapped in at the boundary after the last committed step
+(SURFACE_SPEC \"Re-deployment\", #972): the open K-lines of the CHANGED sequences
+(changed or removed) close interrupted (machine-redeployed) and their sustains
+end. A REMOVED sequence's active events leave the active list; a changed one's
+stay, so an `entry` opens on them at the next step. Unchanged sequences' K-lines
+continue."
+  (kline-begin-if-pending tr)
+  (when (and (klt-capture tr) changed)
+    (flet ((hit (m s) (and (string= m machine-name) (member s changed :test #'string=))))
+      (let* ((all-open (klt-open tr)) (all-sustain (klt-sustain tr))
+             (lines (progn
+                      (setf (klt-open tr) (remove-if-not (lambda (k) (hit (klo-machine k) (klo-sequence k))) all-open)
+                            (klt-sustain tr) (remove-if-not (lambda (s) (hit (kls-machine s) (kls-sequence s))) all-sustain))
+                      (kline-close-all tr "machine-redeployed"))))
+        (setf (klt-open tr) (remove-if (lambda (k) (hit (klo-machine k) (klo-sequence k))) all-open)
+              (klt-sustain tr) (remove-if (lambda (s) (hit (kls-machine s) (kls-sequence s))) all-sustain))
+        (setf (klt-carries tr) (remove-if (lambda (c) (hit (getf c :machine) (getf c :sequence))) (klt-carries tr)))
+        (kline-drop-dead-chains tr)
+        (let ((current (gethash machine-name (klt-current tr))))
+          (when current
+            (setf (gethash machine-name (klt-current tr))
+                  (remove-if (lambda (e) (member (second e) removed :test #'string=)) current))))
+        (kline-persist tr lines)))))
+
 (defun kline-checkpoint-json (tr)
   (obj "format" "re-kline-open/2" "step" (klt-last-step tr) "commit" (klt-last-commit tr)
        "fingerprint" (klt-fingerprint tr)

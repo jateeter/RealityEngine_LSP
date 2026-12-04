@@ -105,6 +105,13 @@
   (klines nil)
   (kline-fingerprint "")
   (kline-fingerprint-version -1)
+  ;; Re-deployment (SURFACE_SPEC "Re-deployment", #972): prepared forms by
+  ;; machine id, ((digest . machine) ...) in arrival order, and the swaps the
+  ;; next committed step reports.
+  (prepared (make-hash-table :test #'equal))
+  (pending-redeployed nil)
+  (redeployed-at-step nil)
+  (redeployed-step -2)
   ;; Runtime snapshots (RealityEngine_CI#287): what each retained step needs,
   ;; and the store.
   (snapshot-retention (make-snapshot-retention))
@@ -418,6 +425,11 @@ Every step reports it, whatever K-line capture says (RealityEngine_CI#972)."
 (defun capture-klines (state step commit composed merge-batch isre osre)
   (handler-case (refresh-corpus-fingerprint state)
     (error (e) (kline-failed state e)))
+  ;; The re-deployments swapped in before this step, which it reports (#972).
+  (setf (reality-state-redeployed-step state) step
+        (reality-state-redeployed-at-step state)
+        (stable-sort (reverse (reality-state-pending-redeployed state)) #'octets< :key (lambda (r) (jstring r "machine" "")))
+        (reality-state-pending-redeployed state) nil)
   (let ((tracker (reality-state-klines state)))
     (when (and tracker (klt-capture tracker) composed)
       (handler-case
@@ -968,6 +980,12 @@ schema does not declare — isActive, state, wasJustMatched — which
                                       (region-length (mapping-input (machine-mapping machine))))
                                    (+ (region-offset (mapping-output (machine-mapping machine)))
                                       (region-length (mapping-output (machine-mapping machine)))))))
+  (when (machine-buses machine)
+    (maphash (lambda (_ regions)
+               (declare (ignore _))
+               (ensure-space-length state (max (+ (region-offset (car regions)) (region-length (car regions)))
+                                               (+ (region-offset (cdr regions)) (region-length (cdr regions))))))
+             (machine-buses machine)))
   (register-compose-subscriptions state machine)
   machine)
 
@@ -1200,6 +1218,8 @@ same state — an engine with nothing loaded requires nothing."
          "latchedEventBitCount" (hash-table-count (reality-state-latched-event-bits state)))))
 
 (defun reset-reality-state (state)
+  ;; A reset releases every prepared re-deployment (#972).
+  (clrhash (reality-state-prepared state))
   ;; Open K-lines close `interrupted` (reset) at the last committed step (#603).
   (when (reality-state-klines state)
     (handler-case (kline-on-reset (reality-state-klines state))
@@ -2039,6 +2059,28 @@ of CESs that completed."
     (setf (jget out "%deprecatedFires") fires)
     out))
 
+(defun bus-merge-operation-json (machine bus pending-outputs)
+  "The merge entry of MACHINE's CESs bound to BUS: their outputs folded under
+`or` onto the bus's output region (SURFACE_SPEC \"Re-deployment\", #972)."
+  (let* ((regions (and (machine-buses machine) (gethash bus (machine-buses machine))))
+         (values (and regions pending-outputs
+                      (fold-output-vectors (mapcar #'pending-output-values pending-outputs) "or"))))
+    (when values
+      (obj "region" (region-json (cdr regions))
+           "machineId" (machine-id machine)
+           "machineName" (or (machine-name machine) "")
+           "outputMergeTransformation" "or"
+           "sequenceIds" (vectorize (sort (remove-duplicates (mapcar #'pending-output-sequence-id pending-outputs)
+                                                             :test #'string=)
+                                          #'string<))
+           "values" (vectorize values)
+           "provenance" (vectorize (remove-duplicates
+                                    (loop for po in pending-outputs
+                                          append (let ((p (pending-output-provenance po)))
+                                                   (if (listp p) (copy-list p) (coerce p 'list))))
+                                    :test #'equal :from-end t))
+           "klines" (vectorize nil)))))
+
 (defun sorted-event-bus-writes (writes)
   (sort writes
         (lambda (left right)
@@ -2198,8 +2240,13 @@ always treated presence as activation; this runtime is the one that differed."
                                   (object-values-sorted (reality-state-machines state))))
          (results (pmap-machines
                    (lambda (machine)
-                     (let ((input (extract-region space (mapping-input (machine-mapping machine)))))
-                       (cons input (process-machine-input machine input :override override))))
+                     (let ((input (extract-region space (mapping-input (machine-mapping machine))))
+                           (bus-inputs (when (machine-buses machine)
+                                         (let ((h (make-hash-table :test #'equal)))
+                                           (maphash (lambda (id regions) (setf (gethash id h) (extract-region space (car regions))))
+                                                    (machine-buses machine))
+                                           h))))
+                       (cons input (process-machine-input machine input :override override :bus-inputs bus-inputs))))
                    machines))
          (composed (make-hash-table :test #'equal)))
     (loop for machine in machines
@@ -2396,6 +2443,12 @@ always treated presence as activation; this runtime is the one that differed."
            ;; withdraws the value without retracting the firings: the event bus
            ;; asks which CESs completed, and every subscription that would have
            ;; fired before must still fire.
+           ;; A bus-bound CES presents on its bus's output region, as an entry of
+           ;; its own folded under `or`, whatever the machine's own CESs did
+           ;; (SURFACE_SPEC "Re-deployment", #972).
+           (dolist (cell (transition-result-bus-outputs result))
+             (let ((op (bus-merge-operation-json machine (car cell) (cdr cell))))
+               (when op (push op merge-batch))))
            (let ((pending (transition-result-pending-outputs result))
                  (merged (transition-result-merged-output result)))
              (when pending
@@ -2918,7 +2971,9 @@ re-deployed before it (SURFACE_SPEC 1.3.0; RealityEngine_CI#972)."
                                         "closed" (vectorize (third delta))
                                         "sustainEnded" (vectorize (fourth delta)))
                                    +json-null+)
-          (jget step "redeployed") (vectorize nil))
+          (jget step "redeployed") (vectorize (when (eql (reality-state-redeployed-step state)
+                                                         (jnumber step "stepNumber" -1))
+                                                (reality-state-redeployed-at-step state))))
     (let ((batch (jget step "mergeBatch")))
       (when (vectorp batch)
         (loop for op across batch
@@ -3385,6 +3440,113 @@ list differed by order alone."
   (let ((body (apply #'obj extra)))
     (setf (jget body "error") message)
     (list :respond status body)))
+
+(defun resolve-machine-id (state key)
+  "A route's :id is a machine id or its corpus name, percent-decoded (#972)."
+  (let ((key (hunchentoot:url-decode key)))
+    (cond ((gethash key (reality-state-machines state)) key)
+          (t (loop for m being the hash-values of (reality-state-machines state)
+                   when (equal (machine-name m) key) return (machine-id m))))))
+
+(defun declared-digest (machine)
+  "The machine's line hash in sha256/resident-declared-v1."
+  (sha256-hex (jcs (or (machine-declared machine) (obj "name" (machine-name machine))))))
+
+(defun prepare-redeployment (state key body)
+  "POST /api/machines/:id/prepare: the new form, parsed, interned and checked
+off the step path, held under its digest."
+  (let* ((id (resolve-machine-id state key))
+         (live (and id (gethash id (reality-state-machines state)))))
+    (cond ((null live) (list :respond 404 (obj "error" "Machine not found")))
+          ((machine-clone-of live) (clone-refused))
+          ((not (jobject-p (jget body "form"))) (list :respond 400 (obj "error" "body needs a form")))
+          (t
+           (handler-case
+               (let ((next (machine-from-json (jget body "form") id)))
+                 (cond ((not (equal (machine-name next) (machine-name live)))
+                        (list :respond 422 (obj "error" "a re-deployment keeps the machine's name")))
+                       ((null (machine-mapping next))
+                        (list :respond 400 (obj "error" "a re-deployed machine needs a perceptualMapping")))
+                       (t
+                        (let ((digest (declared-digest next))
+                              (held (gethash id (reality-state-prepared state))))
+                          (unless (assoc digest held :test #'string=)
+                            (setf (gethash id (reality-state-prepared state)) (append held (list (cons digest next)))))
+                          (list :respond 200 (obj "success" t "machine" (machine-name live)
+                                                  "from" (declared-digest live) "digest" digest))))))
+             (ces-not-disjoint (c)
+               (list :respond 422 (obj "error" "CESs are not disjoint" "machine" (ces-not-disjoint-machine c)
+                                       "events" (vectorize (ces-not-disjoint-events c)))))
+             (error (e) (list :respond 400 (obj "error" (princ-to-string e)))))))))
+
+(defun prepared-redeployments (state key)
+  (let* ((id (resolve-machine-id state key))
+         (live (and id (gethash id (reality-state-machines state)))))
+    (if (null live)
+        (list :respond 404 (obj "error" "Machine not found"))
+        (list :respond 200 (obj "machine" (machine-name live) "live" (declared-digest live)
+                                "prepared" (vectorize (mapcar #'car (gethash id (reality-state-prepared state)))))))))
+
+(defun declared-sequence-forms (machine)
+  "Sequence id -> its declared form in JCS."
+  (let ((h (make-hash-table :test #'equal)))
+    (dolist (sj (jarray-list (or (jget (or (machine-declared machine) (obj)) "sequences") (arr))))
+      (setf (gethash (jstring sj "id" "") h) (jcs sj)))
+    h))
+
+(defun swap-redeployment (state key body)
+  "POST /api/machines/:id/swap: synchronize the prepared form's activity with
+the live machine by sequence and event id (new ones at rest), then replace the
+machine in one assignment, on the actor, between steps."
+  (let* ((id (resolve-machine-id state key))
+         (live (and id (gethash id (reality-state-machines state))))
+         (digest (jstring body "digest" "")))
+    (cond ((null live) (list :respond 404 (obj "error" "Machine not found")))
+          ((string= digest "") (list :respond 400 (obj "error" "body needs a digest")))
+          (t
+           (let* ((held (gethash id (reality-state-prepared state)))
+                  (entry (assoc digest held :test #'string=)))
+             (if (null entry)
+                 (list :respond 409 (obj "error" (format nil "no prepared form ~a" digest)))
+                 (let* ((next (cdr entry))
+                        (from (declared-digest live))
+                        (live-forms (declared-sequence-forms live))
+                        (next-forms (declared-sequence-forms next))
+                        (changed nil) (removed nil))
+                   (setf (gethash id (reality-state-prepared state)) (remove entry held))
+                   (maphash (lambda (sid form)
+                              (let ((old (gethash sid live-forms)))
+                                (when (and old (string/= old form)) (push sid changed))))
+                            next-forms)
+                   (maphash (lambda (sid form)
+                              (declare (ignore form))
+                              (unless (gethash sid next-forms) (push sid changed) (push sid removed)))
+                            live-forms)
+                   ;; Synchronize with the current internment.
+                   (maphash (lambda (sid seq)
+                              (let ((old-seq (gethash sid (machine-sequences live))))
+                                (maphash (lambda (eid ev)
+                                           (let ((old (and old-seq (gethash eid (sequence-vectors old-seq)))))
+                                             (if old
+                                                 (setf (reality-event-active-p ev) (reality-event-active-p old)
+                                                       (reality-event-just-matched-p ev) (reality-event-just-matched-p old)
+                                                       (reality-event-predecessor-chain ev) (reality-event-predecessor-chain old))
+                                                 (setf (reality-event-active-p ev) (reality-event-initial-p ev)
+                                                       (reality-event-just-matched-p ev) nil
+                                                       (reality-event-predecessor-chain ev) nil))))
+                                         (sequence-vectors seq))))
+                            (machine-sequences next))
+                   (setf (machine-source-file next) (machine-source-file live)
+                         (machine-output-merge-locked next) (machine-output-merge-locked live))
+                   (when (and (reality-state-klines state) (klt-capture (reality-state-klines state)))
+                     (handler-case (kline-on-machine-redeployed (reality-state-klines state) (machine-name live) changed removed)
+                       (error (e) (kline-failed state e))))
+                   ;; The pointer swap: one assignment, on the actor, between steps.
+                   (put-machine state next)
+                   (let ((to (declared-digest next)))
+                     (push (obj "machine" (machine-name next) "from" from "to" to)
+                           (reality-state-pending-redeployed state))
+                     (list :respond 200 (obj "success" t "machine" (machine-name next) "from" from "to" to))))))))))
 
 (defun clone-refused ()
   "A clone changes only through recycle: PUT, PATCH or DELETE on one would leave
@@ -4074,6 +4236,16 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
                                                  (cond ((and (consp result) (eq (first result) :respond)) (respond result))
                                                        (result (json-response result))
                                                        (t (error-response "Machine not found" 404))))))
+     ;; Re-deployment (SURFACE_SPEC "Re-deployment", #972).
+     (make-route "POST" "/api/machines/:id/prepare" (lambda (params body query)
+                                                      (declare (ignore query))
+                                                      (respond (actor-ask actor (lambda (state) (prepare-redeployment state (gethash "id" params) body))))))
+     (make-route "GET" "/api/machines/:id/prepared" (lambda (params body query)
+                                                      (declare (ignore body query))
+                                                      (respond (actor-ask actor (lambda (state) (prepared-redeployments state (gethash "id" params)))))))
+     (make-route "POST" "/api/machines/:id/swap" (lambda (params body query)
+                                                   (declare (ignore query))
+                                                   (respond (actor-ask actor (lambda (state) (swap-redeployment state (gethash "id" params) body))))))
      (make-route "DELETE" "/api/machines/:id" (lambda (params body query)
                                                (declare (ignore body query))
                                                (respond (actor-ask actor
