@@ -103,7 +103,19 @@ at the handshake unless some routes are open to devices."
     (tls-load-own-certificate ctx)
     (tls-load-lane-trust ctx)
     (tls-set-session-id-context ctx)
+    (tls-ignore-unexpected-eof ctx)
     ctx))
+
+(defconstant +ssl-op-ignore-unexpected-eof+ #x80 "OpenSSL 3's SSL_OP_IGNORE_UNEXPECTED_EOF.")
+
+(defun tls-ignore-unexpected-eof (ctx)
+  "A client that closes after its response without TLS close_notify ends the
+connection, as on C++ and Scala, instead of signalling an SSL error Hunchentoot
+logs at ERROR. Python's httpx and urllib close that way: localAIStack's 30 s
+health-scope poll put one such line in this PE's log per poll. Nothing about
+the handshake, the profile or the certificate checks changes, and HTTP/1.1
+framing (Content-Length, chunked) already detects a truncated body."
+  (cffi:foreign-funcall "SSL_CTX_set_options" :pointer ctx :uint64 +ssl-op-ignore-unexpected-eof+ :uint64))
 
 (defun tls-set-session-id-context (ctx)
   "A server that verifies client certificates must name a session id context,
