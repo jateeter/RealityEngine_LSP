@@ -3576,9 +3576,12 @@ frames still open are followed to their close after the starter is switched off.
     (bt:with-lock-held ((starter-lock st))
       (let ((role (starter-role st))
             (klines (jget step "klines")))
+        ;; Queued steps may still open frames, so a step is skipped only when
+        ;; nothing is open and nothing is queued.
         (when (or (string/= role "off")
                   (plusp (hash-table-count (starter-kline-frames st)))
-                  (plusp (hash-table-count (starter-delegated st))))
+                  (plusp (hash-table-count (starter-delegated st)))
+                  (starter-queue st) (starter-busy st))
           (let ((chosen (when (and (string/= role "off") (hash-table-p klines))
                           (loop for o across (jget klines "opened")
                                 for focal = (jget o "focal")
