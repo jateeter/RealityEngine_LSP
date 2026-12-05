@@ -44,13 +44,20 @@ Must be called on the request thread — the hunchentoot context is dynamic."
 (defun split-path-components (path)
   (remove "" (split-string (or path "/") #\/) :test #'string=))
 
+(defun raw-request-path ()
+  "The request path as sent, before percent-decoding, without its query. The
+route matcher splits this, so an encoded slash (%2F, a machine name such as
+localai/rag_corrective_cycle) stays inside its segment (#972)."
+  (let ((uri (hunchentoot:request-uri*)))
+    (subseq uri 0 (or (position #\? uri) (length uri)))))
+
 (defun match-pattern (pattern path)
   (let ((expected (split-path-components pattern))
         (actual (split-path-components path))
         (params (make-hash-table :test #'equal)))
     (when (= (length expected) (length actual))
       (loop for e in expected
-            for a in actual
+            for a in (mapcar #'hunchentoot:url-decode actual)
             always (cond
                      ((and (> (length e) 0) (char= (char e 0) #\:))
                       (setf (gethash (subseq e 1) params) a)
@@ -95,7 +102,7 @@ Must be called on the request thread — the hunchentoot context is dynamic."
 
 (defun dispatch-route (routes)
   (let* ((method (string-upcase (symbol-name (hunchentoot:request-method*))))
-         (path (hunchentoot:script-name*))
+         (path (raw-request-path))
          (route (find-if (lambda (route)
                            (and (string= method (route-method route))
                                 (match-pattern (route-pattern route) path)))
@@ -251,16 +258,21 @@ and its response's RE-Clock is received. Returns the body."
 (defun http-get-json (url)
   (parse-json (drakma-body-string (clocked-drakma url (list :method :get)))))
 
+;; A JSON body leaves as UTF-8 octets: drakma encodes a string body as
+;; Latin-1, which refuses any character outside it (an em dash in corpus text).
+(defun json-octets (payload)
+  (sb-ext:string-to-octets (json-stringify payload) :external-format :utf-8))
+
 (defun http-post-json (url payload)
   (parse-json (drakma-body-string
                (clocked-drakma url (list :method :post
-                                         :content (json-stringify payload)
+                                         :content (json-octets payload)
                                          :content-type "application/json")))))
 
 (defun http-request-json (url &key (method :get) payload headers)
   (let ((args (list :method method)))
     (when payload
-      (setf args (append args (list :content (json-stringify payload)
+      (setf args (append args (list :content (json-octets payload)
                                     :content-type "application/json"))))
     (when headers
       (setf args (append args (list :additional-headers headers))))

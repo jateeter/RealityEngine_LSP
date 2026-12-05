@@ -2599,6 +2599,8 @@ minted per runtime, so id order would differ between runtimes
           (observe-corpus state step)
           ;; Step k has committed: the mutation Sources inject here (#972).
           (inject-mutations state)
+          ;; The step's K-line facts go to the frame starter, off the push path (#972).
+          (starter-enqueue step)
           (setf (perception-engine-osre-fold engine) (osre-fold-cells state step))
           ;; Advance playback once per push, after the vector was assembled and
           ;; sent. This also increments global-step. Cursors used to advance
@@ -3013,8 +3015,19 @@ running loop, starts one timer, and returns the interval it runs at."
                                       ;; The ISRE composition controls (CI#603), validated
                                       ;; before anything changes.
                                       (let ((capture (jget body "isreCapture" :missing))
-                                            (bytes (jget body "isreStoreMaxBytes" :missing)))
+                                            (bytes (jget body "isreStoreMaxBytes" :missing))
+                                            (select (let ((v (jget body "frameSelect" :missing)))
+                                                      (if (member v (list :missing +json-null+) :test #'eq) :missing (starter-parse-select v))))
+                                            (refused (when (or (not (eq (jget body "frameStarter" :missing) :missing))
+                                                               (not (eq (jget body "frameOracle" :missing) :missing)))
+                                                       (starter-set (jget body "frameStarter" :missing)
+                                                                    (jget body "frameOracle" :missing)))))
                                         (cond
+                                          ((eq select :invalid) (error-response "frameSelect requires an array of {machine, sequence?}" 400))
+                                          ((progn (unless (eq select :missing)
+                                                    (bt:with-lock-held ((starter-lock *starter*)) (setf (starter-select *starter*) select)))
+                                                  nil))
+                                          (refused (error-response (second refused) (first refused)))
                                           ((not (member capture (list :missing t +json-false+)))
                                            (error-response "isreCapture requires a boolean" 400))
                                           ((and (not (eq bytes :missing))
@@ -3044,7 +3057,19 @@ running loop, starts one timer, and returns the interval it runs at."
                                                  (error-response (format nil "isreCapture requires re-source-kinds/~d in the corpus"
                                                                          +isre-taxonomy-version+)
                                                                  409)
-                                                 (json-response result))))))))
+                                                 (json-response
+                                                  (progn (setf (jget result "frameStarter") (starter-role *starter*)
+                                                               (jget result "frameOracle") (or (starter-oracle *starter*) +json-null+)
+                                                               (jget result "frameSelect") (bt:with-lock-held ((starter-lock *starter*)) (starter-select-json *starter*)))
+                                                         result)))))))))
+   ;; The frame starter (SURFACE_SPEC "Frame starter", #972).
+   (make-route "GET" "/api/frames/started" (lambda (_ body query)
+                                            (declare (ignore _ body query))
+                                            (json-response (starter-started-json))))
+   (make-route "POST" "/api/frames/requests" (lambda (_ body query)
+                                              (declare (ignore _ query))
+                                              (destructuring-bind (status answer) (starter-frame-request body)
+                                                (json-response answer status))))
    ;; The PE half of K-lines (CI#603; SURFACE_SPEC "Routes (PE)").
    (make-route "GET" "/api/isre-composition/stats"
                (lambda (_ body query)
@@ -3466,6 +3491,328 @@ startup — the PE still serves HTTP signals as a pure REST engine."
         (error (c)
           (format *error-output* "[MQTT] bridge failed to start: ~a~%" c))))))
 
+;;; ── The frame starter (SURFACE_SPEC "Frame starter"; CONTINUATIONS_APPROVAL_CHAIN
+;;; "Frames started by a Perception Engine"; RealityEngine_CI#972, C2) ──────
+;;; The PE instigates and the lifecycle governs. After each push, off the push
+;;; path and in step order, the starter opens a frame per opened K-line,
+;;; records a governed firing and resumes k0, and closes the frame at the
+;;; K-line's close. self holds its instance's sole-use key, oracle the shared
+;;; key; a delegate sends the same facts to its oracle's PE. A sandbox replica
+;;; (PE_SANDBOX=1) accepts only off. As C++.
+
+(defstruct (frame-starter (:conc-name starter-))
+  (lock (bt:make-lock "frame-starter"))
+  (wake (bt:make-condition-variable))
+  (queue nil) (thread nil)
+  (role "off") (oracle nil) (reality-url nil) (instance-uuid nil)
+  (kline-frames (make-hash-table :test #'equal))
+  (key-frames (make-hash-table :test #'equal))
+  (machine-ids (make-hash-table :test #'equal))
+  (pending nil) (last nil)
+  ;; Which K-lines are framed (owner, 2026-12-04): none by default; a K-line
+  ;; is framed when, at its open, its machine (and sequence, when named) is
+  ;; selected. A list of (machine . sequence-or-nil).
+  (select nil)
+  (delegated (make-hash-table :test #'equal))
+  ;; frame id -> the key that opened it: a frame is followed to its close with
+  ;; it, whatever the role or the selection does after (owner, 2026-12-04).
+  (frame-keys (make-hash-table :test #'equal))
+  (busy nil)
+  (started 0) (resumed 0) (closed 0) (concurrences 0) (divergences 0) (undelivered 0) (errors 0))
+
+(defvar *starter* (make-frame-starter))
+
+(defun starter-secrets-dir ()
+  (let ((d (env "RE_SECRETS_DIR" nil)))
+    (format nil "~a/RealityEngine_CI/"
+            (if (and d (plusp (length d))) d (namestring (merge-pathnames ".reality-engine/secrets" (user-homedir-pathname)))))))
+
+(defun starter-key (name)
+  (let ((file (concatenate 'string (starter-secrets-dir) name)))
+    (if (probe-file file) (string-trim '(#\Space #\Newline #\Return #\Tab) (safe-read-file file)) "")))
+
+(defun starter-lifecycle-url ()
+  "LIFECYCLE_URL, else the address startUniverse.sh --assets writes beside the
+keys (lifecycle-starter.url), read at use: the stack starts after the PEs."
+  (let ((v (env "LIFECYCLE_URL" nil)))
+    (string-right-trim "/" (if (and v (plusp (length v))) v (starter-key "lifecycle-starter.url")))))
+
+(defun starter-re-instance (st)
+  (or (starter-instance-uuid st)
+      (setf (starter-instance-uuid st)
+            (ignore-errors (jstring (http-get-json (format nil "~a/api/engine/clock" (starter-reality-url st))) "instance" nil)))))
+
+(defun starter-set (role oracle)
+  "Validates and applies a frameStarter / frameOracle change; (status message)
+when refused, else NIL."
+  (let* ((st *starter*)
+         (role (if (eq role :missing) (starter-role st) role))
+         (oracle (cond ((stringp oracle) oracle) ((equal role "delegate") (starter-oracle st)) (t nil))))
+    (cond ((not (stringp role)) (list 400 "frameStarter requires a string"))
+          ((not (member role '("off" "self" "oracle" "delegate") :test #'string=))
+           (list 400 "frameStarter must be off, self, oracle or delegate"))
+          ((and (member (env "PE_SANDBOX" "") '("1" "true") :test #'string=) (string/= role "off"))
+           (list 409 "a sandbox replica starts no frames"))
+          ((and (string= role "delegate") (null oracle)) (list 409 "a delegate needs frameOracle"))
+          ((and (string= role "oracle") (string= (starter-key "lifecycle-starter-shared.token") ""))
+           (list 409 "frameStarter oracle requires its key"))
+          ((and (string= role "self")
+                (let ((uuid (starter-re-instance st)))
+                  (or (null uuid) (string= (starter-key (format nil "lifecycle-starter-~a.token" uuid)) ""))))
+           (list 409 "frameStarter self requires its key"))
+          (t (bt:with-lock-held ((starter-lock st))
+               (setf (starter-role st) role
+                     (starter-oracle st) (and (string= role "delegate") oracle))
+               (when (and (string/= role "off") (null (starter-thread st)))
+                 (setf (starter-thread st) (bt:make-thread #'starter-loop :name "frame-starter"))))
+             nil))))
+
+(defun starter-enqueue (step)
+  "Queues the step's K-line facts for the starter, with the role, the oracle and
+which opened K-lines are selected taken now: a K-line's frame is decided at its
+open, however late the queue reaches it. Off with nothing open, nothing is queued;
+frames still open are followed to their close after the starter is switched off."
+  (let ((st *starter*))
+    (bt:with-lock-held ((starter-lock st))
+      (let ((role (starter-role st))
+            (klines (jget step "klines")))
+        ;; Queued steps may still open frames, so a step is skipped only when
+        ;; nothing is open and nothing is queued.
+        (when (or (string/= role "off")
+                  (plusp (hash-table-count (starter-kline-frames st)))
+                  (plusp (hash-table-count (starter-delegated st)))
+                  (starter-queue st) (starter-busy st))
+          (let ((chosen (when (and (string/= role "off") (hash-table-p klines))
+                          (loop for o across (jget klines "opened")
+                                for focal = (jget o "focal")
+                                for m = (jstring focal "machine" "")
+                                for q = (or (jstring focal "sequence" nil) "")
+                                when (some (lambda (p) (and (string= (car p) m) (or (null (cdr p)) (equal (cdr p) q))))
+                                           (starter-select st))
+                                  collect (jget o "id")))))
+            (setf (starter-queue st)
+                  (append (starter-queue st)
+                          (list (obj "stepNumber" (jget step "stepNumber") "corpus" (jget step "corpus")
+                                     "klines" klines "mergeBatch" (jget step "mergeBatch")
+                                     "role" role "oracle" (or (starter-oracle st) "")
+                                     "selected" (vectorize chosen)))))
+            (bt:condition-notify (starter-wake st))))))))
+
+(defun starter-loop ()
+  (let ((st *starter*))
+    (loop
+      (let ((step (bt:with-lock-held ((starter-lock st))
+                    (loop while (null (starter-queue st)) do (bt:condition-wait (starter-wake st) (starter-lock st)))
+                    (setf (starter-busy st) t)
+                    (pop (starter-queue st)))))
+        (handler-case (starter-step step)
+          (error (e)
+            (bt:with-lock-held ((starter-lock st)) (incf (starter-errors st)))
+            (format *error-output* "~&frame starter: ~a~%" e)))
+        (bt:with-lock-held ((starter-lock st)) (setf (starter-busy st) nil))))))
+
+(defun starter-frame-key (fingerprint machine sequence step reason)
+  (sha256-hex (format nil "re-frame-key/1~%~a~%~a~%~a~%~d~%~a~%" fingerprint machine sequence step reason)))
+
+(defun starter-machine-id (st name)
+  (or (bt:with-lock-held ((starter-lock st)) (gethash name (starter-machine-ids st)))
+      (let ((id (ignore-errors (jstring (http-get-json (format nil "~a/api/machines/~a/prepared" (starter-reality-url st)
+                                                               (path-segment name)))
+                                        "id" nil))))
+        (when id (bt:with-lock-held ((starter-lock st)) (setf (gethash name (starter-machine-ids st)) id)))
+        id)))
+
+(defun starter-lifecycle (method path body key)
+  (http-request-json (concatenate 'string (starter-lifecycle-url) path)
+                     :method method :payload body :headers (list (cons "Authorization" (format nil "Bearer ~a" key)))))
+
+(defun starter-parse-select (value)
+  "A frameSelect value, an array of {machine, sequence?}, as a list of
+(machine . sequence-or-nil); :invalid when malformed."
+  (if (not (vectorp value))
+      :invalid
+      (let ((out '()))
+        (loop for e across value
+              do (let ((m (and (hash-table-p e) (jget e "machine")))
+                       (q (if (hash-table-p e) (jget e "sequence" :missing) :missing)))
+                   (unless (and (stringp m) (plusp (length m))
+                                (or (eq q :missing) (eq q +json-null+) (stringp q)))
+                     (return-from starter-parse-select :invalid))
+                   (push (cons m (and (stringp q) q)) out)))
+        (nreverse out))))
+
+(defun starter-select-json (st)
+  (vectorize (mapcar (lambda (p) (if (cdr p) (obj "machine" (car p) "sequence" (cdr p)) (obj "machine" (car p))))
+                     (starter-select st))))
+
+(defun starter-selected-p (st machine sequence)
+  (bt:with-lock-held ((starter-lock st))
+    (some (lambda (p) (and (string= (car p) machine) (or (null (cdr p)) (equal (cdr p) sequence))))
+          (starter-select st))))
+
+(defun starter-refused (what fid answer)
+  "A lifecycle refusal of a firing, resume or close: counted and logged."
+  (format *error-output* "~&frame starter: ~a ~a refused: ~a~%" what fid
+          (let ((text (ignore-errors (json-stringify answer)))) (subseq (or text "") 0 (min 300 (length (or text ""))))))
+  (bt:with-lock-held ((starter-lock *starter*)) (incf (starter-errors *starter*))))
+
+(defun starter-step (step)
+  (let* ((st *starter*)
+         (role (jstring step "role" "off"))
+         (oracle (let ((o (jstring step "oracle" ""))) (and (plusp (length o)) o)))
+         (chosen (coerce (or (jget step "selected") #()) 'list))
+         (klines (jget step "klines")))
+    (when (hash-table-p klines)
+      (let* ((instance (starter-re-instance st))
+             (fingerprint (jstring (jget step "corpus") "fingerprint" ""))
+             (key (cond ((string= role "oracle") (starter-key "lifecycle-starter-shared.token"))
+                        ((string= role "self") (starter-key (format nil "lifecycle-starter-~a.token" instance)))
+                        (t "")))
+             (n (jnumber step "stepNumber" 0)))
+        ;; New frames: only K-lines selected at their open, and only while on.
+        (unless (string= role "off")
+          (loop for o across (jget klines "opened")
+                when (member (jget o "id") chosen :test #'equal)
+                  do (let* ((focal (jget o "focal"))
+                            (machine (jstring focal "machine" ""))
+                            (sequence (or (jstring focal "sequence" nil) ""))
+                            (open (jget o "open"))
+                            (fk (starter-frame-key fingerprint machine sequence (truncate (jnumber open "step" 0))
+                                                   (jstring open "reason" "departure"))))
+                       (if (string= role "delegate")
+                           (progn
+                             (bt:with-lock-held ((starter-lock st)) (setf (gethash (jget o "id") (starter-delegated st)) t))
+                             (starter-delegate "opened" fk (jget o "id") n oracle machine sequence))
+                           (let* ((kline (obj "id" (jget o "id") "instance" instance
+                                              "focal" (obj "machine" machine "machineId" (starter-machine-id st machine) "sequence" sequence)
+                                              "open" open "chain" (jget o "chain") "continues" (jget o "continues") "fedBy" (jget o "fedBy")))
+                                  (f (starter-lifecycle :post "/klines/frames" (obj "key" fk "kline" kline "corpus" (jget step "corpus")) key)))
+                             (bt:with-lock-held ((starter-lock st))
+                               (if (jstring f "frameId" nil)
+                                   (let ((fid (jstring f "frameId")))
+                                     (setf (gethash (jget o "id") (starter-kline-frames st)) fid
+                                           (gethash fid (starter-frame-keys st)) key)
+                                     (when (string= role "oracle") (setf (gethash fk (starter-key-frames st)) fid))
+                                     (incf (starter-started st))
+                                     (setf (starter-last st)
+                                           (last (append (starter-last st)
+                                                         (list (obj "kline" (jget o "id") "key" fk "frameId" fid "step" n)))
+                                                 64)))
+                                   (incf (starter-errors st))))))))
+          (when (string= role "oracle") (starter-settle-pending)))
+        ;; A governed firing of a K-line this PE follows: recorded, and k0
+        ;; resumed at the frame's first, with the key that opened it.
+        (loop for op across (or (jget step "mergeBatch") #())
+              when (hash-table-p (jget op "governance"))
+                do (loop for kid across (or (jget op "klines") #())
+                         do (cond
+                              ((bt:with-lock-held ((starter-lock st)) (gethash kid (starter-delegated st)))
+                               (when (string= role "delegate") (starter-delegate "firing" "" kid n oracle)))
+                              (t
+                               (multiple-value-bind (fid fkey)
+                                   (bt:with-lock-held ((starter-lock st))
+                                     (let ((fid (gethash kid (starter-kline-frames st))))
+                                       (values fid (and fid (gethash fid (starter-frame-keys st))))))
+                                 (when fid
+                                   (let ((fired (starter-lifecycle :post (format nil "/klines/frames/~a/firings" fid)
+                                                                   (obj "step" n "op" op) fkey)))
+                                     (cond
+                                       ((not (jstring fired "revision" nil)) (starter-refused "firing" fid fired))
+                                       ;; k0 is resumed once, at the frame's first firing;
+                                       ;; later firings are recorded only.
+                                       ((eql (jnumber (jget fired "frame") "firings" 0) 1)
+                                        (let ((resumed (starter-lifecycle :post (format nil "/frames/~a/continuations/k0/resume" fid)
+                                                                          (obj "generation" 1) fkey)))
+                                          (if (jstring resumed "outcome" nil)
+                                              (bt:with-lock-held ((starter-lock st)) (incf (starter-resumed st)))
+                                              (starter-refused "resume" fid resumed)))))))))))))
+        ;; A close of a K-line this PE follows, whatever the role is now.
+        (loop for c across (jget klines "closed")
+              do (multiple-value-bind (fid fkey delegated)
+                     (bt:with-lock-held ((starter-lock st))
+                       (let ((was (remhash (jget c "id") (starter-delegated st)))
+                             (fid (gethash (jget c "id") (starter-kline-frames st))))
+                         (remhash (jget c "id") (starter-kline-frames st))
+                         (values fid (and fid (prog1 (gethash fid (starter-frame-keys st)) (remhash fid (starter-frame-keys st)))) was)))
+                   (when (and fid (not delegated))
+                     (let ((closed (starter-lifecycle :post (format nil "/klines/frames/~a/close" fid)
+                                                      (obj "outcome" (jget c "outcome") "reason" (jget c "reason")
+                                                           "step" (jget (jget c "close") "step") "difference" (jget c "difference")
+                                                           "subsumedBy" (jget c "subsumedBy"))
+                                                      fkey)))
+                       (if (jstring closed "outcome" nil)
+                           (bt:with-lock-held ((starter-lock st)) (incf (starter-closed st)))
+                           (starter-refused "close" fid closed)))))))))
+
+(defun starter-delegate (event fk kline step oracle-id &optional machine sequence)
+  "A delegate's request to its oracle's PE, resolved through the instance
+registry. Undeliverable: counted, and nothing is started."
+  (let* ((st *starter*)
+         (url (ignore-errors
+               (loop for i across (jget (http-get-json (env "RE_REGISTRY_URL" "")) "instances")
+                     when (equal (jstring i "id" nil) oracle-id) return (jstring i "pe_url" nil)))))
+    (unless (and url (ignore-errors (http-post-json (format nil "~a/api/frames/requests" url)
+                                                    (obj "key" fk "kline" kline "instance" (starter-re-instance st)
+                                                         "machine" (or machine +json-null+) "sequence" (or sequence +json-null+)
+                                                         "step" step "event" event))
+                                   t))
+      (bt:with-lock-held ((starter-lock st)) (incf (starter-undelivered st))))))
+
+(defun starter-record-concurrence (fid request)
+  (let* ((st *starter*)
+         (r (starter-lifecycle :post (format nil "/frames/~a/concurrences" fid)
+                               (obj "instance" (jget request "instance") "kline" (jget request "kline") "key" (jget request "key"))
+                               (starter-key "lifecycle-starter-shared.token")))
+         (verdict (jstring r "verdict" "pending")))
+    (bt:with-lock-held ((starter-lock st))
+      (cond ((string= verdict "concurrence") (incf (starter-concurrences st)))
+            ((string= verdict "divergence") (incf (starter-divergences st)))))
+    (obj "success" t "frame" fid "verdict" verdict)))
+
+(defun starter-frame-request (body)
+  "POST /api/frames/requests, on an oracle: (status body)."
+  (let* ((st *starter*)
+         (machine (jstring body "machine" nil))
+         ;; A K-line outside this oracle's own selection is untracked here,
+         ;; answered at once and never held as pending.
+         (untracked (and machine (equal (jstring body "event" nil) "opened")
+                         (not (starter-selected-p st machine (or (jstring body "sequence" nil) "")))))
+         (fid (bt:with-lock-held ((starter-lock st))
+                (cond ((string/= (starter-role st) "oracle") :not-oracle)
+                      (untracked :untracked)
+                      ((not (equal (jstring body "event" nil) "opened")) :later)
+                      (t (or (gethash (jstring body "key" "") (starter-key-frames st))
+                             (progn (setf (starter-pending st) (append (starter-pending st) (list body))) :later)))))))
+    (case fid
+      (:not-oracle (list 409 (obj "error" "this PE is not an oracle")))
+      (:later (list 200 (obj "success" t "frame" +json-null+ "verdict" "pending")))
+      (:untracked (list 200 (obj "success" t "frame" +json-null+ "verdict" "untracked")))
+      (t (list 200 (starter-record-concurrence fid body))))))
+
+(defun starter-settle-pending ()
+  (let* ((st *starter*)
+         (ready (bt:with-lock-held ((starter-lock st))
+                  (let (now keep)
+                    (dolist (p (starter-pending st))
+                      (let ((fid (gethash (jstring p "key" "") (starter-key-frames st))))
+                        (if fid (push (cons fid p) now) (push p keep))))
+                    (setf (starter-pending st) (nreverse keep))
+                    (nreverse now)))))
+    (loop for (fid . p) in ready do (starter-record-concurrence fid p))))
+
+(defun starter-started-json ()
+  (let ((st *starter*))
+    (bt:with-lock-held ((starter-lock st))
+      (obj "role" (starter-role st) "oracle" (or (starter-oracle st) +json-null+)
+           "select" (vectorize (mapcar (lambda (p) (if (cdr p) (obj "machine" (car p) "sequence" (cdr p)) (obj "machine" (car p))))
+                                       (starter-select st)))
+           "started" (starter-started st) "resumed" (starter-resumed st) "closed" (starter-closed st)
+           "concurrences" (starter-concurrences st) "divergences" (starter-divergences st)
+           "undelivered" (starter-undelivered st) "pending" (length (starter-pending st)) "errors" (starter-errors st)
+           "queued" (+ (length (starter-queue st)) (if (starter-busy st) 1 0))
+           "open" (hash-table-count (starter-kline-frames st))
+           "last" (vectorize (starter-last st))))))
+
 (defun start-perception-service (&key (port 5600)
                                       (reality-url "http://localhost:5601")
                                       (localai-url "http://localhost:4000")
@@ -3483,6 +3830,19 @@ startup — the PE still serves HTTP signals as a pure REST engine."
     (setf (perception-state-isre state) (make-engine-isre-recorder (participant-clock-uuid *pe-clock*)))
     (let ((rec (perception-state-isre state))) (kstore-refresh-warnings (isr-store rec) (isre-controls rec)))
     (load-integrations-config state)
+    ;; The frame starter's RE and its role at boot (PE_FRAME_STARTER,
+    ;; PE_FRAME_ORACLE); off unless configured (#972).
+    (setf (starter-reality-url *starter*) reality-url)
+    (let ((sel (env "PE_FRAME_SELECT" "")))
+      (when (plusp (length sel))
+        (let ((parsed (handler-case (starter-parse-select (parse-json sel)) (error () :invalid))))
+          (if (eq parsed :invalid)
+              (format *error-output* "~&frame starter: PE_FRAME_SELECT refused: an array of {machine, sequence?} is required~%")
+              (setf (starter-select *starter*) parsed)))))
+    (let ((role (env "PE_FRAME_STARTER" "")))
+      (when (plusp (length role))
+        (let ((refused (starter-set role (let ((o (env "PE_FRAME_ORACLE" ""))) (if (plusp (length o)) o :missing)))))
+          (when refused (format *error-output* "~&frame starter: PE_FRAME_STARTER=~a refused: ~a~%" role (second refused))))))
     ;; No machine catalog is copied (option A, RealityEngine_CI#972): the merge
     ;; entry carries its fold's transformation, and dispatch fills its binding
     ;; cache on demand (FETCH-MACHINE-FOR-DISPATCH).
