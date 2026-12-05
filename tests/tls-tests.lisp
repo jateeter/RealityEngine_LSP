@@ -122,6 +122,13 @@ and 127.0.0.1), a revoked client and a client from another CA."
            (let ((ok (tls-sh (format nil "( printf 'POST /json HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\n{}'; sleep 1 ) | perl -e 'alarm shift; exec @ARGV' 5 ~a s_client -quiet -no_ign_eof -connect 127.0.0.1:~a -servername localhost -CAfile ~a/ca.crt ~a"
                                      (tls-openssl) re-port dir own))))
              (assert-true (tls-answered ok 200) "a valid JSON body still reaches the route"))
+           ;; A client that closes without close_notify (Python's httpx and urllib)
+           ;; ends the connection quietly, as on C++ and Scala, rather than as an
+           ;; SSL error at ERROR.
+           (let ((ctx (reality-engine-lsp::make-server-tls-context t)))
+             (assert-true (logtest reality-engine-lsp::+ssl-op-ignore-unexpected-eof+
+                                   (cffi:foreign-funcall "SSL_CTX_get_options" :pointer ctx :uint64))
+                          "serve: an unexpected EOF is a close, not an error"))
            (let ((brief (tls-s-client dir re-port "/health" (format nil "~a -brief" own))))
              (assert-true (or (search "TLS_AES_256_GCM_SHA384" brief) (search "TLS_CHACHA20_POLY1305_SHA256" brief))
                           "serve: the negotiated suite is in the profile"))
