@@ -15,7 +15,11 @@
 (defstruct reality-event
   id elements initial-p active-p match-algorithm metadata next-ids output-vectors just-matched-p predecessor-chain)
 (defstruct (ces (:constructor make-ces) (:conc-name sequence-))
-  id name metadata schema-version deprecated-at replaced-by vectors)
+  id name metadata schema-version deprecated-at replaced-by vectors
+  ;; The mutation-bus interconnection this CES is bound to, or NIL: it reads
+  ;; that edge's busInputRegion and writes its busOutputRegion instead of the
+  ;; machine's mapping (SURFACE_SPEC "Re-deployment", RealityEngine_CI#972).
+  (bus nil))
 (defstruct machine id name description metadata mapping match-algorithm arbiter-rule
                    output-merge-transformation
                    ;; Interlock on the transformation above. Initialised LOCKED:
@@ -40,6 +44,10 @@
                    ;; travel with the machine definition.
                    (transitions-inhibited nil)
                    sequences
+                   ;; mutation-bus interconnections, id -> (busInputRegion .
+                   ;; busOutputRegion), and the notification one's id (#972).
+                   (buses nil)
+                   (notification-bus nil)
                    ;; The corpus file this machine was loaded from, by file name,
                    ;; or NIL for one registered from a request body.
                    ;; Cloneability reads it (SURFACE_SPEC.md, "Cloneable
@@ -412,7 +420,10 @@ than guessing (MV-FOLD-REFUSES-P)."
 (defstruct pending-output sequence-id values provenance action-code)
 
 (defstruct transition-result input-vector timestamp sequence-results sequence-outputs
-                             machine-output merged-output pending-outputs arbiter-metadata)
+                             machine-output merged-output pending-outputs arbiter-metadata
+                             ;; A bus-bound CES's outputs: ((bus-id . pending-outputs) ...),
+                             ;; presented on the bus's output region (#972).
+                             (bus-outputs nil))
 
 (defun comparator-name (value)
   (string-downcase (or value "gte")))
@@ -498,6 +509,8 @@ ways and no comparison would find a majority (RealityEngine_CI#197)."
       (setf (jget out "schemaVersion") (sequence-schema-version sequence)))
     (when (sequence-deprecated-at sequence)
       (setf (jget out "deprecatedAt") (sequence-deprecated-at sequence)))
+    (when (sequence-bus sequence)
+      (setf (jget out "bus") (sequence-bus sequence)))
     (when (sequence-replaced-by sequence)
       (setf (jget out "replacedBy") (sequence-replaced-by sequence)))
     out))
@@ -751,7 +764,7 @@ was evaluated with the weaker predicate no matter what the loader recorded
            (sequence-vectors sequence))
   sequence)
 
-(defun process-machine-input (machine input &key override)
+(defun process-machine-input (machine input &key override bus-inputs)
   ;; transitionsInhibited: accept the Universal Reality Event and do not pass it
   ;; forward (SURFACE_SPEC.md). The event is ADMITTED — this is not a refusal —
   ;; so the shape returned is that of a machine which matched nothing: no
@@ -780,16 +793,39 @@ was evaluated with the weaker predicate no matter what the loader recorded
   (let ((sequence-results (make-hash-table :test #'equal))
         (sequence-outputs (make-hash-table :test #'equal))
         (all-outputs nil)
-        (sequences-with-output 0))
+        (sequences-with-output 0)
+        (main-sequences 0)
+        (bus-outputs nil))
     (dolist (sequence (machine-sequences-by-id machine))
-      (let* ((result (transition-sequence sequence input :override override))
-             (outputs (jget result "%outputs")))
-        (remhash "%outputs" result)
-        (when outputs (incf sequences-with-output))
-        (setf all-outputs (append all-outputs outputs)
-              (gethash (sequence-id sequence) sequence-results) result
-              (gethash (sequence-id sequence) sequence-outputs) outputs)))
-    (let* ((total (hash-table-count (machine-sequences machine)))
+      (let ((bus (sequence-bus sequence)))
+        (if bus
+            ;; Bound to a bus: its own input, kept out of the arbiter and the fold.
+            (let* ((regions (and (machine-buses machine) (gethash bus (machine-buses machine))))
+                   (bus-input (or (and bus-inputs (gethash bus bus-inputs))
+                                  (make-list (if regions (region-length (car regions)) 0) :initial-element 0.0d0)))
+                   (result (transition-sequence sequence bus-input :override override))
+                   (outputs (jget result "%outputs")))
+              (remhash "%outputs" result)
+              (setf (gethash (sequence-id sequence) sequence-results) result)
+              (when outputs
+                (let ((cell (assoc bus bus-outputs :test #'string=))
+                      (pos (mapcar (lambda (output)
+                                     (make-pending-output :sequence-id (sequence-id sequence)
+                                                          :values (output-vector-vector output)
+                                                          :provenance (output-vector-provenance output)))
+                                   outputs)))
+                  (if cell
+                      (setf (cdr cell) (append (cdr cell) pos))
+                      (setf bus-outputs (append bus-outputs (list (cons bus pos))))))))
+            (let* ((result (transition-sequence sequence input :override override))
+                   (outputs (jget result "%outputs")))
+              (incf main-sequences)
+              (remhash "%outputs" result)
+              (when outputs (incf sequences-with-output))
+              (setf all-outputs (append all-outputs outputs)
+                    (gethash (sequence-id sequence) sequence-results) result
+                    (gethash (sequence-id sequence) sequence-outputs) outputs)))))
+    (let* ((total main-sequences)
            (rule (arbiter-name (machine-arbiter-rule machine)))
            (should-output (cond
                             ((string= rule "and") (and (> total 0) (= sequences-with-output total)))
@@ -866,6 +902,7 @@ was evaluated with the weaker predicate no matter what the loader recorded
                              (machine-output-merge-transformation machine)
                              :chain-top (machine-chain-top machine))))
         (make-transition-result
+         :bus-outputs bus-outputs
          :input-vector input
          :timestamp (now-ms)
          :sequence-results sequence-results

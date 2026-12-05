@@ -187,6 +187,12 @@ the whole set sorted by key, per the contract."
   triggers-enabled-p trigger-dispatch-mode trigger-graphql-url envelopes-created replays-created dispatch-errors
   dropped-no-governance dropped-no-dispatch dropped-catalog-cold
   machine-catalog machine-catalog-lock machine-catalog-refreshed-at
+  ;; MACHINE-CATALOG is the on-demand binding cache since option A (#972);
+  ;; the fingerprint it was filled under.
+  (binding-cache-fingerprint nil)
+  ;; The machines' mutation Sources by machine name (SURFACE_SPEC
+  ;; "Re-deployment", #972).
+  (mutation-sources (make-hash-table :test #'equal))
   catalog-cold-warned-p
   dispatch-ledger dispatch-ledger-limit
   ;; localAI/MCP invocation ledger (RealityEngine_Machines#152). Mirrors the
@@ -989,33 +995,6 @@ in the envelope too. Implemented long before any route called it (#100)."
         (incf (perception-state-replays-created state))
         record))))
 
-(defun refresh-machine-catalog (state &key quiet)
-  "Fetch /api/machines from RE and atomically replace the local catalog.
-Intended to be called from the background refresher thread only — never
-from the actor thread.  Soft-fails: existing catalog is preserved on error.
-
-Returns the machine count on success (0 is a success — the RE is up and holds
-no machines) or NIL on failure.  QUIET suppresses the per-failure log line,
-used during warm-up where losing the race with the RE's listener is expected
-and the retry loop reports the outcome once instead."
-  (handler-case
-      (let* ((response (http-get-json (format nil "~a/api/machines?summary=true"
-                                              (perception-state-reality-url state))))
-             (machines (jarray-list (or (jget response "machines") (arr))))
-             (new-catalog (make-hash-table :test #'equal)))
-        (dolist (machine machines)
-          (let ((id (jstring machine "id" nil)))
-            (when (and id (not (string= id "")))
-              (setf (gethash id new-catalog) machine))))
-        (bt:with-lock-held ((perception-state-machine-catalog-lock state))
-          (setf (perception-state-machine-catalog state) new-catalog
-                (perception-state-machine-catalog-refreshed-at state) (now-ms)))
-        (length machines))
-    (error (condition)
-      (unless quiet
-        (format *error-output* "~&[dispatch] machine catalog refresh failed: ~a~%" condition))
-      nil)))
-
 (defun note-catalog-cold-drop (state machine-id)
   "Log the first dispatch dropped to a cold catalog, once per process.
 
@@ -1042,80 +1021,119 @@ Returns NIL when the machine is absent or the catalog is still warming up."
   (bt:with-lock-held ((perception-state-machine-catalog-lock state))
     (gethash machine-id (perception-state-machine-catalog state))))
 
-(defparameter +machine-catalog-refresh-interval+ 60
-  "Steady-state seconds between machine catalog refreshes.")
-
-(defparameter +machine-catalog-warmup-initial-delay+ 0.1
-  "Seconds before the first warm-up retry; doubles up to the warm-up cap.")
-
-(defparameter +machine-catalog-warmup-max-delay+ 2
-  "Ceiling on the warm-up backoff, in seconds.
-
-Deliberately far below the steady interval.  Backing off toward 60 s while
-still cold would reintroduce exactly the gap this fixes — an RE that takes 30 s
-to load a large corpus would be met by a PE that had already stretched its
-retry to the better part of a minute.  Capping here bounds the cold window to
-roughly this value no matter how slow the RE is, at a cost of one failed
-connect every 2 s, which stops the moment the catalog warms.")
-
-(defparameter +machine-catalog-warmup-warn-after+ 8
-  "Warm-up attempts to make quietly before reporting that the catalog is cold.")
-
-(defun start-machine-catalog-refresher (state)
-  "Spawn the background thread that keeps the machine catalog warm.
-
-Warm-up first, then the steady cadence.  `start.sh` spawns the RE and the PE
-concurrently and this refresher starts before the PE's own HTTP listener, so
-the initial fetch races the RE's listener and normally loses.  Falling straight
-into the 60 s interval on that loss left the catalog empty for a full minute,
-and every dispatch in that window was dropped through the same branch as a
-machine with no dispatch binding — a transient infrastructure failure laundered
-into what reads as a deliberate business decision (#63).
-
-Warm-up retries on an exponential backoff from 100 ms, capped at
-+machine-catalog-warmup-max-delay+, until the first fetch succeeds.  A startup
-race now costs milliseconds, and an RE slow to load a large corpus costs at
-most the cap rather than a minute.  There is no attempt limit: giving up would
-put the PE back in the state this fixes, only permanently.
-
-Warm-up failures are expected, so they are not logged per attempt — one line
-after +machine-catalog-warmup-warn-after+ attempts, and one on success.
-
-Every error is treated as retryable, deliberately.  The condition raised when
-the RE is not yet listening is USOCKET:INVALID-ARGUMENT-ERROR, not the
-CONNECTION-REFUSED-ERROR the name would suggest: sb-bsd-sockets reports
-ECONNREFUSED correctly (errno 61 on Darwin), but usocket maps errnos by number
-against Linux values, has no entry for 61, and falls through to its generic
-invalid-argument condition.  Special-casing a refusal here would therefore not
-match on this platform."
-  (bt:make-thread
-   (lambda ()
-     (let ((delay +machine-catalog-warmup-initial-delay+)
-           (attempts 0))
-       (loop
-         (incf attempts)
-         (let ((count (refresh-machine-catalog state :quiet t)))
-           (when count
-             (format *standard-output*
-                     "~&[dispatch] machine catalog warm after ~a attempt~:p: ~a machine~:p~%"
-                     attempts count)
-             (return)))
-         (when (= attempts +machine-catalog-warmup-warn-after+)
-           (format *error-output*
-                   "~&[dispatch] machine catalog still cold after ~a attempts; retrying (RE at ~a)~%"
-                   attempts (perception-state-reality-url state)))
-         (sleep delay)
-         (setf delay (min (* delay 2) +machine-catalog-warmup-max-delay+))))
-     (loop
-       (sleep +machine-catalog-refresh-interval+)
-       (refresh-machine-catalog state)))
-   :name "machine-catalog-refresher"))
+(defun path-segment (raw)
+  "RAW as one URL path segment, percent-encoded (RFC 3986 unreserved kept)."
+  (with-output-to-string (out)
+    (loop for byte across (sb-ext:string-to-octets raw :external-format :utf-8)
+          for ch = (code-char byte)
+          do (if (or (char<= #\a ch #\z) (char<= #\A ch #\Z) (char<= #\0 ch #\9) (find ch "-._~"))
+                 (write-char ch out)
+                 (format out "%~2,'0X" byte)))))
 
 (defun fetch-machine-for-dispatch (state machine-id)
-  "Return the cached machine record for machine-id, or NIL when absent.
-Never performs a blocking RE call — the catalog is maintained by the
-background refresher thread."
-  (get-cached-machine state machine-id))
+  "The machine record for MACHINE-ID from the binding cache, filled on demand
+by GET /api/machines/:id on the RE the first time it is needed (option A,
+RealityEngine_CI#972): one entry per machine that has needed one, never the
+corpus. Returns (values MACHINE FAILED-P): FAILED-P when the RE could not be
+asked, so the drop says nothing about the machine; MACHINE NIL with FAILED-P
+NIL when the RE does not hold it."
+  (let ((cached (get-cached-machine state machine-id)))
+    (when cached (return-from fetch-machine-for-dispatch (values cached nil))))
+  (handler-case
+      (let* ((body (http-get-json (format nil "~a/api/machines/~a" (perception-state-reality-url state)
+                                          (path-segment machine-id))))
+             (machine (and (jobject-p body) (jget body "machine"))))
+        (if (jobject-p machine)
+            (progn
+              (bt:with-lock-held ((perception-state-machine-catalog-lock state))
+                (setf (gethash machine-id (perception-state-machine-catalog state)) machine
+                      (perception-state-machine-catalog-refreshed-at state) (now-ms)))
+              (values machine nil))
+            (values nil nil)))
+    (error () (values nil t))))
+
+(defstruct mutation-source id machine-id cell (queue nil) (presenting nil) (swaps-refused 0))
+
+(defun re-refusal-status (answer)
+  "The status a refusal the RE answered names (the client reads bodies)."
+  (let ((e (or (jstring answer "error" nil) "")))
+    (cond ((string= e "Machine not found") 404)
+          ((or (eql 0 (search "a clone" e)) (eql 0 (search "no prepared form" e))) 409)
+          ((or (search "not disjoint" e) (search "keeps the machine's name" e)) 422)
+          (t 400))))
+
+(defun accept-mutation (state key body)
+  "POST /api/machines/:id/mutation: the RE names the machine and its
+notification cell, then prepares the mutation (the body, unread); the
+machine's Source queues the digest and announces it at the next step."
+  (let* ((seg (path-segment (hunchentoot:url-decode key)))
+         (url (perception-state-reality-url state))
+         (named (handler-case (http-get-json (format nil "~a/api/machines/~a/prepared" url seg))
+                  (error (e) (return-from accept-mutation (list 502 (obj "error" (princ-to-string e))))))))
+    (unless (jstring named "machine" nil)
+      (return-from accept-mutation (list 404 (obj "error" "Machine not found"))))
+    (let ((cell (jget named "notificationCell")))
+      (unless (numberp cell)
+        (return-from accept-mutation (list 409 (obj "error" "machine declares no notification cell"))))
+      (let* ((answer (handler-case (http-post-json (format nil "~a/api/machines/~a/prepare" url seg) body)
+                       (error (e) (return-from accept-mutation (list 502 (obj "error" (princ-to-string e)))))))
+             (digest (jstring answer "digest" nil))
+             (name (jstring named "machine" "")))
+        (if (null digest)
+            (list (re-refusal-status answer) answer)
+            (let ((src (or (gethash name (perception-state-mutation-sources state))
+                           (setf (gethash name (perception-state-mutation-sources state))
+                                 (make-mutation-source :id (format nil "mutation-~a" (subseq (sha256-hex name) 0 16)))))))
+              (setf (mutation-source-machine-id src) (jstring named "id" "")
+                    (mutation-source-cell src) (truncate cell)
+                    (mutation-source-queue src) (append (mutation-source-queue src) (list digest)))
+              (list 202 (obj "success" t "machine" name "digest" digest "source" (mutation-source-id src)))))))))
+
+(defun inject-mutations (state)
+  "Once per push, after the RE answered step k and before ISRE(k+1) is
+presented: a Source that presented in that step withdraws; each Source with
+prepared digests asks for the swaps in acceptance order, drops its machine's
+binding cache entry, and presents 1.0 on its cell in the next ISRE. It never
+writes 0.0: the machine's clearer ends the notice (#972)."
+  (let ((sources (perception-engine-sources (perception-state-engine state))))
+    (maphash
+     (lambda (name src)
+       (when (mutation-source-presenting src)
+         (remhash (mutation-source-id src) sources)
+         (setf (mutation-source-presenting src) nil))
+       (when (mutation-source-queue src)
+         (let ((swapped nil) (refused 0))
+           (dolist (digest (mutation-source-queue src))
+             (let ((answer (ignore-errors
+                            (http-post-json (format nil "~a/api/machines/~a/swap" (perception-state-reality-url state)
+                                                    (path-segment name))
+                                            (obj "digest" digest)))))
+               (if (and answer (eq (jget answer "success") t)) (setf swapped t) (incf refused))))
+           (setf (mutation-source-queue src) nil)
+           (incf (mutation-source-swaps-refused src) refused)
+           (when swapped
+             (bt:with-lock-held ((perception-state-machine-catalog-lock state))
+               (remhash (mutation-source-machine-id src) (perception-state-machine-catalog state)))
+             (let ((source (source-from-json
+                            (obj "id" (mutation-source-id src) "type" "sensor" "name" (format nil "mutation: ~a" name)
+                                 "sensorId" (mutation-source-id src)
+                                 "region" (obj "offset" (mutation-source-cell src) "length" 1)
+                                 "lastValue" (vectorize (list 1)) "lastUpdated" (now-ms) "ttlMs" 86400000
+                                 "origin" "mutation" "active" t))))
+               (setf (gethash (mutation-source-id src) sources) source
+                     (mutation-source-presenting src) t))))))
+     (perception-state-mutation-sources state))))
+
+(defun observe-corpus (state step)
+  "Drop the whole binding cache when the step's corpus fingerprint moves: a
+runtime edit changes it, so an edited binding is never served stale. The
+per-machine re-deployment notice (#972, B2) narrows this."
+  (let ((fp (jstring (or (jget step "corpus") (obj)) "fingerprint" "")))
+    (when (plusp (length fp))
+      (bt:with-lock-held ((perception-state-machine-catalog-lock state))
+        (unless (equal fp (perception-state-binding-cache-fingerprint state))
+          (clrhash (perception-state-machine-catalog state))
+          (setf (perception-state-binding-cache-fingerprint state) fp))))))
 
 (defun ces-semantics-from-values (values)
   "Build outputVector.semantics: [{index, label}…] matching CPP / TS helpers."
@@ -1278,7 +1296,11 @@ infrastructure failure indistinguishable from a deliberate business decision
 (#63).  The second value is additive — callers that want only the record are
 unaffected."
   (let* ((machine-id (jstring operation "machineId" ""))
-         (machine (or machine-json-override (fetch-machine-for-dispatch state machine-id)))
+         (fill-failed nil)
+         (machine (or machine-json-override
+                      (multiple-value-bind (m failed) (fetch-machine-for-dispatch state machine-id)
+                        (setf fill-failed failed)
+                        m)))
          (md (and machine (jget machine "metadata")))
          (binding (and md (ces-dispatch-binding md (jget operation "values"))))
          (agent (and binding (jstring binding "agent" nil)))
@@ -1286,7 +1308,7 @@ unaffected."
     ;; Drop.  A cold catalog is reported separately from a genuine no-binding
     ;; decision: with no catalog loaded, MACHINE is NIL for every machine and
     ;; the drop carries no information about this one.
-    (when (and (null machine) (machine-catalog-cold-p state))
+    (when (and (null machine) fill-failed)
       (return-from record-dispatch-envelope (values nil :catalog-cold)))
     (when (or (null machine)
               (null agent) (string= agent "")
@@ -2513,9 +2535,14 @@ minted per runtime, so id order would differ between runtimes
     (dolist (op (jarray-list (or (jget step "mergeBatch") (arr))))
       (let* ((machine-id (jstring op "machineId" ""))
              (region (jget op "region"))
-             (cached (and (plusp (length machine-id)) (get-cached-machine state machine-id)))
-             (name (or (and cached (jstring cached "name" nil)) (jstring op "machineName" machine-id)))
-             (transformation (or (and cached (jstring cached "outputMergeTransformation" nil)) "or")))
+             (name (jstring op "machineName" machine-id))
+             ;; The entry carries the transformation its fold applied (SURFACE_SPEC
+             ;; 1.3.0, #972). An RE that predates it is read through the cache.
+             (transformation
+               (or (jstring op "outputMergeTransformation" nil)
+                   (let ((m (and (plusp (length machine-id)) (fetch-machine-for-dispatch state machine-id))))
+                     (and m (jstring m "outputMergeTransformation" nil)))
+                   "or")))
         (when (and (plusp (length machine-id)) (jobject-p region))
           (let ((offset (truncate (or (jget region "offset") -1)))
                 (len (truncate (or (jget region "length") 0))))
@@ -2569,6 +2596,9 @@ minted per runtime, so id order would differ between runtimes
             (update-from-perceptual-space engine next-ps))
           ;; The OSRE cells this push produced, read before the reply is
           ;; narrowed (section 4.4b).
+          (observe-corpus state step)
+          ;; Step k has committed: the mutation Sources inject here (#972).
+          (inject-mutations state)
           (setf (perception-engine-osre-fold engine) (osre-fold-cells state step))
           ;; Advance playback once per push, after the vector was assembled and
           ;; sent. This also increments global-step. Cursors used to advance
@@ -3106,6 +3136,11 @@ running loop, starts one timer, and returns the interval it runs at."
                                                              (lambda (state)
                                                                (source-contention-json
                                                                 (perception-state-engine state)))))))
+   (make-route "POST" "/api/machines/:id/mutation" (lambda (params body query)
+                                                     (declare (ignore query))
+                                                     (destructuring-bind (status answer)
+                                                         (actor-ask actor (lambda (state) (accept-mutation state (gethash "id" params) body)))
+                                                       (json-response answer status))))
    (make-route "DELETE" "/api/sources/:id" (lambda (params body query)
                                             (declare (ignore body query))
                                             (json-response
@@ -3448,9 +3483,9 @@ startup — the PE still serves HTTP signals as a pure REST engine."
     (setf (perception-state-isre state) (make-engine-isre-recorder (participant-clock-uuid *pe-clock*)))
     (let ((rec (perception-state-isre state))) (kstore-refresh-warnings (isr-store rec) (isre-controls rec)))
     (load-integrations-config state)
-    ;; Background machine catalog refresher — best-effort initial fetch + 60 s loop.
-    ;; Starts before HTTP so the catalog is warm before the first push cycle.
-    (start-machine-catalog-refresher state)
+    ;; No machine catalog is copied (option A, RealityEngine_CI#972): the merge
+    ;; entry carries its fold's transformation, and dispatch fills its binding
+    ;; cache on demand (FETCH-MACHINE-FOR-DISPATCH).
     ;; Intern the corpus test sources — part of ingesting the machines, not an
     ;; optional extra. A machine's `inputSequences` become a test source over
     ;; its own region, and those sources are the material the ISRE seed queue is
