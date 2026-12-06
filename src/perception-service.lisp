@@ -187,9 +187,8 @@ the whole set sorted by key, per the contract."
   triggers-enabled-p trigger-dispatch-mode trigger-graphql-url envelopes-created replays-created dispatch-errors
   dropped-no-governance dropped-no-dispatch dropped-catalog-cold
   machine-catalog machine-catalog-lock machine-catalog-refreshed-at
-  ;; MACHINE-CATALOG is the on-demand binding cache since option A (#972);
-  ;; the fingerprint it was filled under.
-  (binding-cache-fingerprint nil)
+  ;; MACHINE-CATALOG is the on-demand binding cache since option A (#972),
+  ;; kept until invalidated per machine by mutation swap or step.redeployed.
   ;; The machines' mutation Sources by machine name (SURFACE_SPEC
   ;; "Re-deployment", #972).
   (mutation-sources (make-hash-table :test #'equal))
@@ -1125,15 +1124,28 @@ writes 0.0: the machine's clearer ends the notice (#972)."
      (perception-state-mutation-sources state))))
 
 (defun observe-corpus (state step)
-  "Drop the whole binding cache when the step's corpus fingerprint moves: a
-runtime edit changes it, so an edited binding is never served stale. The
-per-machine re-deployment notice (#972, B2) narrows this."
-  (let ((fp (jstring (or (jget step "corpus") (obj)) "fingerprint" "")))
-    (when (plusp (length fp))
-      (bt:with-lock-held ((perception-state-machine-catalog-lock state))
-        (unless (equal fp (perception-state-binding-cache-fingerprint state))
-          (clrhash (perception-state-machine-catalog state))
-          (setf (perception-state-binding-cache-fingerprint state) fp))))))
+  "Keep the binding cache until invalidated per machine (mutation swap or
+the RE's step.redeployed notice)."
+  (let ((redeployed (jget step "redeployed")))
+    (when (jarray-p redeployed)
+      (let ((names nil))
+        (dolist (entry (jarray-list redeployed))
+          (let ((name (jstring entry "machine" "")))
+            (when (plusp (length name))
+              (pushnew name names :test #'string=))))
+        (when names
+          (bt:with-lock-held ((perception-state-machine-catalog-lock state))
+            (let ((catalog (perception-state-machine-catalog state))
+                  (drop nil))
+              (maphash (lambda (id machine)
+                         (let ((cached-name (jstring machine "name" "")))
+                           (when (or (member id names :test #'string=)
+                                     (and (plusp (length cached-name))
+                                          (member cached-name names :test #'string=)))
+                             (push id drop))))
+                       catalog)
+              (dolist (id drop)
+                (remhash id catalog)))))))))
 
 (defun ces-semantics-from-values (values)
   "Build outputVector.semantics: [{index, label}…] matching CPP / TS helpers."
