@@ -116,7 +116,7 @@ rebuild, three times per launch, the first time a runner comes up with a cold
 
 ## Runtime Contract
 
-- Keep RE/PE routes and payloads aligned with C++ and Scala.
+- Keep RE/PE routes, K2 A2A routes (`docs/A2A_FRAMEWORK.md`), and payloads aligned with C++ and Scala.
 - Treat JSON serialization, machine loading, and PE source state as parity-sensitive.
 - A step composes in parallel and resolves atomically (RealityEngine_CI#375):
   `compose-machines` runs every machine's composition from ISRE(n) through

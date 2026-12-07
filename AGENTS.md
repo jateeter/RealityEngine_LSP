@@ -8,7 +8,7 @@ This repo contains the Common Lisp Reality Engine and Perception Engine implemen
 
 ## Development Rules
 
-- Treat JSON serialization, route behavior, machine loading, MQTT mapping, and PE source state as parity-sensitive.
+- Treat JSON serialization, route behavior, machine loading, MQTT mapping, A2A Framework routes (`docs/A2A_FRAMEWORK.md`), and PE source state as parity-sensitive.
 - Prefer small, explicit Lisp changes and keep package boundaries clear.
 - Preserve repo-local Quicklisp/SBCL assumptions.
 - Keep generated/runtime Quicklisp artifacts out of source commits unless requested.

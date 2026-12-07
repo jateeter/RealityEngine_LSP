@@ -3827,6 +3827,7 @@ the file; nothing read from inside it."
   (osre-fold-operator-tests)
   (fold-declared-rule-tests)
   (auto-push-tests)
+  (a2a-tests)
 
   ;; The cesgen oracle set — see tests/oracle-parity-tests.lisp. Runs last:
   ;; it walks the whole corpus and is by far the slowest check here.
