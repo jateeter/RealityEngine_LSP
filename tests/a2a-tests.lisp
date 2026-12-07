@@ -204,4 +204,108 @@
       (assert-equal 409
                     (car (reality-engine-lsp::a2a-resolve-ask
                           svc ask-id (reality-engine-lsp::obj "decision" "deny" "approver" "rev-2")))
-                    "Duplicate ask resolution returns 409"))))
+                    "Duplicate ask resolution returns 409")))
+
+  (let* ((tmp-dir (format nil "~a/lsp_a2a_k6.json" (uiop:temporary-directory)))
+         (svc (reality-engine-lsp::make-a2a-service-from-env "inst-lsp-k4-0001" :port 5600)))
+    (with-open-file (out tmp-dir :direction :output :if-exists :supersede)
+      (write-string "{\"a2a\":{\"agents\":{\"localLangChainStack\":{\"url\":\"https://127.0.0.1:8090\",\"mtls\":true}}}}" out))
+    (unwind-protect
+        (progn
+          (reality-engine-lsp::a2a-load-directory svc tmp-dir)
+          (let ((resolved (reality-engine-lsp::a2a-resolve-agent svc "localLangChainStack")))
+            (assert-true (and resolved (string= "https://127.0.0.1:8090" (reality-engine-lsp::jstring resolved "url" "")))
+                         "K6 a2a-resolve-agent loads a2a.agents")
+            (assert-true (null (reality-engine-lsp::a2a-resolve-agent svc "missing-agent"))
+                         "K6 missing agent returns nil")))
+      (when (probe-file tmp-dir) (delete-file tmp-dir)))
+
+    (let* ((events nil)
+           (seen-url nil)
+           (seen-msg-id nil)
+           (transport-ok (lambda (url headers rpc)
+                           (declare (ignore headers))
+                           (setf seen-url url
+                                 seen-msg-id (reality-engine-lsp::jstring
+                                              (reality-engine-lsp::jget
+                                               (reality-engine-lsp::jget rpc "params") "message")
+                                              "messageId" ""))
+                           (reality-engine-lsp::obj
+                            "jsonrpc" "2.0"
+                            "id" (reality-engine-lsp::jget rpc "id")
+                            "result" (reality-engine-lsp::obj
+                                      "task" (reality-engine-lsp::obj
+                                              "id" "remote-lsp-1"
+                                              "status" (reality-engine-lsp::obj "state" "TASK_STATE_COMPLETED"))))))
+           (d-res (reality-engine-lsp::a2a-dispatch-a2a
+                   svc
+                   (reality-engine-lsp::obj "dispatchId" "disp-k4-1" "agentId" "localLangChainStack" "skill" "ifrs-steward")
+                   :transport transport-ok
+                   :on-dispatch-status (lambda (d st) (push (cons d st) events)))))
+      (assert-equal "delivered" (reality-engine-lsp::jstring d-res "status" "") "K4 dispatch maps COMPLETED -> delivered")
+      (assert-equal "https://127.0.0.1:8090" seen-url "K4 uses resolved directory URL")
+      (assert-equal "re:inst-lsp-k4-0001:disp-k4-1:1" seen-msg-id "K4 deterministic messageId")
+      (assert-equal "delivered" (cdr (first events)) "K4 updates ledger delivered"))
+
+    (let ((d-ask (reality-engine-lsp::a2a-dispatch-a2a
+                  svc
+                  (reality-engine-lsp::obj "dispatchId" "disp-k4-ask" "agentId" "localLangChainStack" "requiresApproval" t))))
+      (assert-equal "parked" (reality-engine-lsp::jstring d-ask "status" "") "K4 K7 ask parks dispatch before send"))
+
+    (unwind-protect
+        (progn
+          (sb-posix:setenv "RE_TLS" "on" 1)
+          (let ((tls-fail (reality-engine-lsp::a2a-dispatch-a2a
+                           svc (reality-engine-lsp::obj "dispatchId" "disp-tls-fail" "targetUrl" "http://127.0.0.1:8090"))))
+            (assert-equal "failed" (reality-engine-lsp::jstring tls-fail "status" "") "K11 fails closed on plaintext URL")
+            (assert-true (search "tls_profile_violation" (reality-engine-lsp::jstring tls-fail "error" ""))
+                         "K11 reports tls_profile_violation")))
+      (sb-posix:unsetenv "RE_TLS"))
+
+    (let* ((headers `(("A2A-Version" . "1.0") ("A2A-Extensions" . ,reality-engine-lsp::+re-a2a-extension-uri+)))
+           (bad-frame (reality-engine-lsp::obj
+                       "jsonrpc" "2.0" "id" "k5-bad" "method" "SendMessage"
+                       "params" (reality-engine-lsp::obj
+                                 "message" (reality-engine-lsp::obj
+                                            "messageId" "m-k5-bad"
+                                            "metadata" (reality-engine-lsp::obj
+                                                        reality-engine-lsp::+re-a2a-extension-uri+
+                                                        (reality-engine-lsp::obj
+                                                         "profile" (reality-engine-lsp::arr "frame")
+                                                         "frame" (reality-engine-lsp::obj "assetId" "a1")))))))
+           (bad-res (reality-engine-lsp::a2a-handle-rpc svc headers bad-frame))
+           (commits 0)
+           (good-commit (reality-engine-lsp::obj
+                         "jsonrpc" "2.0" "id" "k5-good" "method" "SendMessage"
+                         "params" (reality-engine-lsp::obj
+                                   "message" (reality-engine-lsp::obj
+                                              "messageId" "m-k5-good" "contextId" "sess-k5"
+                                              "parts" (reality-engine-lsp::arr
+                                                       (reality-engine-lsp::obj "data" (reality-engine-lsp::obj "values" (reality-engine-lsp::obj "risk" 0.25))))
+                                              "metadata" (reality-engine-lsp::obj
+                                                          reality-engine-lsp::+re-a2a-extension-uri+
+                                                          (reality-engine-lsp::obj
+                                                           "profile" (reality-engine-lsp::arr "dispatch" "frame")
+                                                           "dispatch" (reality-engine-lsp::obj "dispatchId" "d-k5-good")
+                                                           "frame" (reality-engine-lsp::obj
+                                                                    "assetId" "asset-k5"
+                                                                    "continuation" (reality-engine-lsp::obj "continuationId" "k1" "generation" 1))))))))
+           (good-res (reality-engine-lsp::a2a-handle-rpc
+                      svc headers good-commit
+                      :on-commit-ingress (lambda (vals ext) (declare (ignore vals ext)) (incf commits)))))
+      (assert-equal 400 (car bad-res) "K5 rejects incomplete frame profile")
+      (assert-equal 200 (car good-res) "K5 accepts valid SendMessage commit")
+      (assert-equal 1 commits "K5 commit gate invokes on-commit-ingress callback"))
+
+    (let* ((mcp-res (reality-engine-lsp::a2a-wrap-mcp-call
+                     svc "sess-mcp" "resources/read"
+                     :params (reality-engine-lsp::obj "uri" "https://pod.test/a.ttl")
+                     :executor (lambda (m p) (declare (ignore p)) (reality-engine-lsp::obj "method" m "ok" t))))
+           (st (reality-engine-lsp::a2a-status-json svc))
+           (tele (reality-engine-lsp::jget st "telemetry"))
+           (agbom (reality-engine-lsp::jget st "agbom")))
+      (assert-true (eq t (reality-engine-lsp::jget mcp-res "allowed")) "K10 MCP call allowed and audited")
+      (assert-equal "protocols/MCP/resources/read" (reality-engine-lsp::jstring mcp-res "hook" "") "K10 uses protocols/MCP/* hook")
+      (assert-true (>= (reality-engine-lsp::jnumber tele "dispatchesTotal" 0) 2) "K9 telemetry counts dispatches")
+      (assert-true (>= (reality-engine-lsp::jnumber tele "mcpCallsTotal" 0) 1) "K9 telemetry counts MCP calls")
+      (assert-true (eq t (reality-engine-lsp::jget agbom "mcpWrapped")) "K9 agbom declares mcpWrapped"))))

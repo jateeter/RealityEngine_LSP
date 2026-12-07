@@ -34,7 +34,14 @@
     ("steps/agentResponse" "allow" "deny")
     ("steps/memoryStore" "allow" "deny")
     ("steps/turnEnd" "allow")
-    ("steps/sessionEnd" "allow")))
+    ("steps/sessionEnd" "allow")
+    ("protocols/MCP/initialize" "allow" "deny" "ask")
+    ("protocols/MCP/resources/list" "allow" "deny" "ask")
+    ("protocols/MCP/resources/read" "allow" "deny" "ask")
+    ("protocols/MCP/prompts/list" "allow" "deny" "ask")
+    ("protocols/MCP/prompts/get" "allow" "deny" "ask")
+    ("protocols/MCP/notifications/resources/updated" "allow" "deny" "ask")
+    ("protocols/MCP/notifications/progress" "allow" "deny" "ask")))
 
 ;;; ── K8 Octets, SHA-256, RFC 2104 HMAC-SHA256, RFC 5869 HKDF-SHA256 ─────────
 
@@ -500,6 +507,7 @@
   (enabled-p t)
   (directory-path "config/integrations.json")
   (directory-agent-count 0)
+  (directory-agents (make-hash-table :test #'equal))
   (policy nil)
   (policy-error nil)
   (policy-digest nil)
@@ -510,13 +518,27 @@
   (ask-order nil)
   (tasks (make-hash-table :test #'equal))
   (task-order nil)
-  (sequence-counter 0))
+  (sequence-counter 0)
+  (dispatches-total 0)
+  (decisions-allow 0)
+  (decisions-deny 0)
+  (decisions-ask 0)
+  (mcp-calls-total 0)
+  (commits-allowed 0)
+  (commits-denied 0))
 
 (defun a2a-default-policy ()
   (obj "policyVersion" +a2a-policy-version+
        "default" (obj "disposition" "allow" "reason" "default-allow")
        "rules" (arr (obj "id" "ask-explicit-approval"
                          "hook" "steps/userMessage"
+                         "when" (obj "field" "extension.dispatch.requiresApproval"
+                                     "op" "eq"
+                                     "value" t)
+                         "then" (obj "disposition" "ask"
+                                     "reason" "requires-distinct-approver"))
+                    (obj "id" "ask-explicit-tool-approval"
+                         "hook" "steps/toolCallRequest"
                          "when" (obj "field" "extension.dispatch.requiresApproval"
                                      "op" "eq"
                                      "value" t)
@@ -529,25 +551,115 @@
       (read-sequence buf in)
       buf)))
 
-(defun a2a-load-directory (service)
+(defun a2a-load-directory (service &optional explicit-path)
   (let* ((dir-env (env "RE_A2A_DIRECTORY_PATH" nil))
          (int-env (env "INTEGRATIONS_CONFIG" nil))
-         (path (or (and dir-env (plusp (length dir-env)) dir-env)
+         (path (or (and explicit-path (plusp (length explicit-path)) explicit-path)
+                   (and dir-env (plusp (length dir-env)) dir-env)
                    (and int-env (plusp (length int-env)) int-env)
                    "config/integrations.json")))
-    (setf (a2a-service-directory-path service) path
-          (a2a-service-directory-agent-count service) 0)
-    (handler-case
-        (when (probe-file path)
-          (let* ((doc (parse-json (uiop:read-file-string path)))
-                 (agents (jget doc "a2aAgents" nil))
-                 (ints (jget doc "integrations" nil)))
-            (setf (a2a-service-directory-agent-count service)
-                  (cond ((jobject-p agents) (hash-table-count agents))
-                        ((vectorp agents) (length agents))
-                        ((vectorp ints) (length ints))
-                        (t 0)))))
-      (error () (setf (a2a-service-directory-agent-count service) 0)))))
+    (bt:with-lock-held ((a2a-service-lock service))
+      (setf (a2a-service-directory-path service) path
+            (a2a-service-directory-agent-count service) 0)
+      (clrhash (a2a-service-directory-agents service))
+      (handler-case
+          (when (probe-file path)
+            (let* ((doc (parse-json (uiop:read-file-string path)))
+                   (a2a-sec (and (jobject-p doc) (jget doc "a2a" nil)))
+                   (a2a-agents-nested (and (jobject-p a2a-sec) (jget a2a-sec "agents" nil)))
+                   (agents (and (jobject-p doc) (jget doc "a2aAgents" nil)))
+                   (ints (and (jobject-p doc) (jget doc "integrations" nil)))
+                   (tbl (a2a-service-directory-agents service)))
+              (when (jobject-p a2a-agents-nested)
+                (maphash (lambda (k v) (when (plusp (length k)) (setf (gethash k tbl) v)))
+                         a2a-agents-nested))
+              (cond
+                ((jobject-p agents)
+                 (maphash (lambda (k v) (when (plusp (length k)) (setf (gethash k tbl) v))) agents))
+                ((vectorp agents)
+                 (loop for item across agents
+                       when (jobject-p item)
+                       do (let ((id (or (let ((s (jstring item "id" ""))) (and (plusp (length s)) s))
+                                        (jstring item "name" ""))))
+                            (when (plusp (length id)) (setf (gethash id tbl) item))))))
+              (when (vectorp ints)
+                (loop for item across ints
+                      when (and (jobject-p item) (string= (jstring item "kind" "") "a2a"))
+                      do (let ((id (jstring item "id" "")))
+                           (when (plusp (length id)) (setf (gethash id tbl) item)))))
+              (setf (a2a-service-directory-agent-count service) (hash-table-count tbl))))
+        (error ()
+          (clrhash (a2a-service-directory-agents service))
+          (setf (a2a-service-directory-agent-count service) 0))))))
+
+(defun a2a-resolve-agent (service agent-id)
+  (bt:with-lock-held ((a2a-service-lock service))
+    (gethash agent-id (a2a-service-directory-agents service))))
+
+(defun a2a-record-disposition-metric-locked (service disposition)
+  (cond
+    ((string= disposition "allow") (incf (a2a-service-decisions-allow service)))
+    ((string= disposition "deny") (incf (a2a-service-decisions-deny service)))
+    ((string= disposition "ask") (incf (a2a-service-decisions-ask service)))))
+
+(defun a2a-validate-frame-profile (ext)
+  (unless (jobject-p ext)
+    (return-from a2a-validate-frame-profile "re-a2a-v0.1 extension must be a JSON object"))
+  (let* ((profile (jget ext "profile" nil))
+         (has-frame-profile nil))
+    (when (and profile (not (eq profile +json-null+)))
+      (unless (vectorp profile)
+        (return-from a2a-validate-frame-profile "Invalid extension profile list"))
+      (loop for p across profile
+            do (cond
+                 ((and (stringp p) (string= p "frame")) (setf has-frame-profile t))
+                 ((and (stringp p) (string= p "dispatch")) nil)
+                 (t (return-from a2a-validate-frame-profile "Invalid extension profile list")))))
+    (let ((frame (jget ext "frame" nil)))
+      (when (and has-frame-profile (not (jobject-p frame)))
+        (return-from a2a-validate-frame-profile "Extension profile declares 'frame' without frame object"))
+      (when (jobject-p frame)
+        (when (or (jget frame "assetId" nil) (jget frame "continuation" nil) has-frame-profile)
+          (when (zerop (length (jstring frame "assetId" "")))
+            (return-from a2a-validate-frame-profile "frame.assetId is required"))
+          (let ((cont (jget frame "continuation" nil)))
+            (unless (jobject-p cont)
+              (return-from a2a-validate-frame-profile "frame.continuation object is required"))
+            (when (zerop (length (jstring cont "continuationId" "")))
+              (return-from a2a-validate-frame-profile "frame.continuation.continuationId is required"))
+            (let ((gen (jget cont "generation" :missing)))
+              (cond
+                ((not (eq gen :missing))
+                 (unless (and (integerp gen) (>= gen 0))
+                   (return-from a2a-validate-frame-profile "frame.continuation.generation must be a non-negative integer")))
+                (has-frame-profile
+                 (return-from a2a-validate-frame-profile "frame.continuation.generation must be a non-negative integer"))))
+            (dolist (rk '("documents" "upstreamRefs"))
+              (let ((refs (jget frame rk nil)))
+                (when (and refs (not (eq refs +json-null+)))
+                  (unless (vectorp refs)
+                    (return-from a2a-validate-frame-profile (format nil "frame.~a must be a list" rk)))
+                  (loop for ref across refs
+                        do (unless (jobject-p ref)
+                             (return-from a2a-validate-frame-profile (format nil "frame.~a entry must be an object" rk)))
+                           (dolist (req-k '("uri" "revision" "sha256"))
+                             (when (zerop (length (jstring ref req-k "")))
+                               (return-from a2a-validate-frame-profile
+                                 (format nil "frame.~a entry missing required ~a" rk req-k))))))))
+            (let* ((res-by (let ((c (jget cont "resumableBy" nil)))
+                             (if (vectorp c) c (jget frame "resumableBy" nil))))
+                   (ext-disp (jget ext "dispatch" nil))
+                   (principal (if (jobject-p ext-disp) (jstring ext-disp "principal" "") ""))
+                   (action (jstring frame "action" "")))
+              (when (plusp (length principal))
+                (when (vectorp res-by)
+                  (unless (loop for r across res-by thereis (and (stringp r) (string= r principal)))
+                    (return-from a2a-validate-frame-profile "principal_not_resumable")))
+                (when (and (member action '("approve" "record" "publish") :test #'string=)
+                           (>= (length principal) 6)
+                           (string= principal "agent:" :end1 6))
+                  (return-from a2a-validate-frame-profile "principal_not_resumable"))))))))
+    nil))
 
 (defun make-a2a-service-from-env (instance-uuid &key (port 5600))
   (let ((svc (make-a2a-service :instance-uuid instance-uuid :listen-port port)))
@@ -615,16 +727,36 @@
 
 (defun a2a-status-json (service)
   (bt:with-lock-held ((a2a-service-lock service))
-    (obj "participation" (if (a2a-service-enabled-p service) "active" "not-active")
-         "enabled" (json-bool (a2a-service-enabled-p service))
-         "reA2aVersion" +re-a2a-version+
-         "a2aVersion" +a2a-version+
-         "acsVersion" +acs-version+
-         "policyDigest" (or (a2a-service-policy-digest service) +json-null+)
-         "directory" (obj "path" (a2a-service-directory-path service)
-                          "agentCount" (a2a-service-directory-agent-count service))
-         "openSessions" (hash-table-count (a2a-service-session-chains service))
-         "instanceUuid" (a2a-service-instance-uuid service))))
+    (let ((agent-ids nil))
+      (maphash (lambda (k v) (declare (ignore v)) (push k agent-ids))
+               (a2a-service-directory-agents service))
+      (setf agent-ids (sort agent-ids #'string<))
+      (let ((agent-vec (vectorize agent-ids)))
+        (obj "participation" (if (a2a-service-enabled-p service) "active" "not-active")
+             "enabled" (json-bool (a2a-service-enabled-p service))
+             "reA2aVersion" +re-a2a-version+
+             "a2aVersion" +a2a-version+
+             "acsVersion" +acs-version+
+             "policyDigest" (or (a2a-service-policy-digest service) +json-null+)
+             "directory" (obj "path" (a2a-service-directory-path service)
+                              "agentCount" (a2a-service-directory-agent-count service)
+                              "agents" agent-vec)
+             "openSessions" (hash-table-count (a2a-service-session-chains service))
+             "telemetry" (obj "dispatchesTotal" (a2a-service-dispatches-total service)
+                              "decisionsAllow" (a2a-service-decisions-allow service)
+                              "decisionsDeny" (a2a-service-decisions-deny service)
+                              "decisionsAsk" (a2a-service-decisions-ask service)
+                              "mcpCallsTotal" (a2a-service-mcp-calls-total service)
+                              "commitsAllowed" (a2a-service-commits-allowed service)
+                              "commitsDenied" (a2a-service-commits-denied service))
+             "agbom" (obj "reA2aVersion" +re-a2a-version+
+                          "a2aVersion" +a2a-version+
+                          "acsVersion" +acs-version+
+                          "policyDigest" (or (a2a-service-policy-digest service) +json-null+)
+                          "directoryAgents" agent-vec
+                          "mcpWrapped" t
+                          "boundaryTlsProfile" "re-transport-2026.11")
+             "instanceUuid" (a2a-service-instance-uuid service))))))
 
 (defun a2a-list-asks (service &optional status-filter)
   (bt:with-lock-held ((a2a-service-lock service))
@@ -732,7 +864,7 @@
 (defun a2a-header-ci (headers target-lower)
   (cdr (assoc target-lower headers :test (lambda (a b) (string-equal a (string b))))))
 
-(defun a2a-handle-rpc (service headers body &key on-dispatch-status)
+(defun a2a-handle-rpc (service headers body &key on-dispatch-status on-commit-ingress)
   (unless (jobject-p body)
     (return-from a2a-handle-rpc (cons 400 (a2a-jsonrpc-error +json-null+ -32600 "Invalid JSON-RPC request object"))))
   (let ((rpc-id (multiple-value-bind (v present-p) (gethash "id" body)
@@ -749,14 +881,14 @@
         (return-from a2a-handle-rpc (cons 400 (a2a-jsonrpc-error rpc-id -32602 "Missing required re-a2a-v0.1 URI in A2A-Extensions")))))
     (let ((params (or (jget body "params" nil) (obj))))
       (cond
-        ((string= method "tasks/get")
+        ((or (string= method "tasks/get") (string= method "GetTask"))
          (let ((task-id (jstring params "id" "")))
            (bt:with-lock-held ((a2a-service-lock service))
              (let ((task (gethash task-id (a2a-service-tasks service))))
                (if task
                    (cons 200 (a2a-jsonrpc-ok rpc-id (obj "task" task)))
                    (cons 404 (a2a-jsonrpc-error rpc-id -32004 "Task not found")))))))
-        ((string= method "tasks/cancel")
+        ((or (string= method "tasks/cancel") (string= method "CancelTask"))
          (let ((task-id (jstring params "id" "")))
            (bt:with-lock-held ((a2a-service-lock service))
              (let ((task (gethash task-id (a2a-service-tasks service))))
@@ -765,7 +897,7 @@
                      (setf (gethash "status" task) (obj "state" "TASK_STATE_CANCELED"))
                      (cons 200 (a2a-jsonrpc-ok rpc-id (obj "task" task))))
                    (cons 404 (a2a-jsonrpc-error rpc-id -32004 "Task not found")))))))
-        ((not (string= method "message/send"))
+        ((not (or (string= method "message/send") (string= method "SendMessage")))
          (cons 404 (a2a-jsonrpc-error rpc-id -32601 (format nil "Method not found: ~a" method))))
         ((not (a2a-service-enabled-p service))
          (cons 503 (a2a-jsonrpc-error rpc-id -32002 "A2A participation is not-active")))
@@ -781,6 +913,10 @@
              (when (a2a-contains-forbidden-token-key-p ext)
                (return-from a2a-handle-rpc
                  (cons 400 (a2a-jsonrpc-error rpc-id -32602 "token_in_extension_forbidden"))))
+             (let ((frame-err (a2a-validate-frame-profile ext)))
+               (when frame-err
+                 (return-from a2a-handle-rpc
+                   (cons 400 (a2a-jsonrpc-error rpc-id -32602 frame-err)))))
              (let* ((ext-ctx (let ((c (jget ext "context" nil))) (if (jobject-p c) c (obj))))
                     (ext-disp (let ((d (jget ext "dispatch" nil))) (if (jobject-p d) d (obj))))
                     (session-id (or (let ((s (jstring msg "contextId" ""))) (and (plusp (length s)) s))
@@ -793,8 +929,19 @@
                                   (a2a-service-instance-uuid service)))
                     (hook (let ((s (jstring ext "hook" "")))
                             (if (plusp (length s)) s "steps/userMessage")))
+                    (commit-values (let ((parts (jget msg "parts" nil))
+                                         (found nil))
+                                     (when (vectorp parts)
+                                       (loop for part across parts
+                                             for d = (and (jobject-p part) (jget part "data" nil))
+                                             for vals = (and (jobject-p d) (jget d "values" nil))
+                                             when (jobject-p vals)
+                                             do (setf found vals) (return)))
+                                     found))
                     (decision nil)
                     (audit-entry nil)
+                    (commit-decision nil)
+                    (committed-p nil)
                     (ask-id nil)
                     (task-id nil)
                     (task-copy nil)
@@ -804,12 +951,13 @@
                         (eff-dispatch-id (if (plusp (length dispatch-id)) dispatch-id (format nil "dispatch-~d" seq)))
                         (req-id (if (plusp (length msg-id)) msg-id (format nil "req-~d" seq)))
                         (clock (obj "instance" (a2a-service-instance-uuid service) "lamport" seq "step" seq))
+                        (caller-obj (let ((c (jget params "caller" nil)))
+                                      (if (jobject-p c) c (obj "service" "a2a-caller"))))
                         (eval-payload (obj "request" (obj "requestId" req-id
                                                           "sessionId" session-id
                                                           "nonce" (jstring msg "nonce" "")
                                                           "timestampMs" (or (jnumber msg "timestampMs" nil) (now-ms)))
-                                           "caller" (let ((c (jget params "caller" nil)))
-                                                      (if (jobject-p c) c (obj "service" "a2a-caller")))
+                                           "caller" caller-obj
                                            "extension" ext
                                            "message" msg)))
                    (setf decision (a2a-evaluate-policy (a2a-service-policy service)
@@ -820,6 +968,30 @@
                                                        :now-ms (now-ms)))
                    (setf audit-entry (a2a-append-session-audit-locked service session-id hook eval-payload decision clock))
                    (setf disposition (jstring decision "disposition" "deny"))
+                   (a2a-record-disposition-metric-locked service disposition)
+                   (when (and (string= disposition "allow") commit-values)
+                     (let* ((c-seq (incf (a2a-service-sequence-counter service)))
+                            (c-clock (obj "instance" (a2a-service-instance-uuid service) "lamport" c-seq "step" c-seq))
+                            (c-payload (obj "request" (obj "requestId" (format nil "~a:commit" req-id)
+                                                           "sessionId" session-id
+                                                           "nonce" (jstring msg "nonce" "")
+                                                           "timestampMs" (now-ms))
+                                            "caller" caller-obj
+                                            "extension" ext
+                                            "values" commit-values)))
+                       (setf commit-decision (a2a-evaluate-policy (a2a-service-policy service)
+                                                                  "steps/memoryStore"
+                                                                  c-payload
+                                                                  :clock c-clock
+                                                                  :replay-cache (a2a-service-replay-cache service)
+                                                                  :now-ms (now-ms)))
+                       (setf audit-entry (a2a-append-session-audit-locked service session-id "steps/memoryStore"
+                                                                          c-payload commit-decision c-clock))
+                       (let ((c-disp (jstring commit-decision "disposition" "deny")))
+                         (a2a-record-disposition-metric-locked service c-disp)
+                         (if (string= c-disp "allow")
+                             (progn (setf committed-p t) (incf (a2a-service-commits-allowed service)))
+                             (incf (a2a-service-commits-denied service))))))
                    (when (string= disposition "ask")
                      (setf ask-id (format nil "ask-~d" seq))
                      (setf (gethash ask-id (a2a-service-asks service))
@@ -846,7 +1018,8 @@
                                          "status" (obj "state" state-str)
                                          "artifacts" (arr (obj "artifactId" (format nil "art-~d" seq)
                                                                "parts" (arr (obj "data" (obj "accepted" (json-bool (string= disposition "allow"))
-                                                                                             "disposition" disposition)))
+                                                                                             "disposition" disposition
+                                                                                             "committed" (json-bool committed-p))))
                                                                "metadata" (obj +re-a2a-extension-uri+ ext))))))
                      (setf (gethash task-id (a2a-service-tasks service)) task-obj)
                      (push task-id (a2a-service-task-order service))
@@ -868,7 +1041,269 @@
                                                  "decision" decision
                                                  "audit" audit-entry))))
                  (t
-                  (cons 200 (a2a-jsonrpc-ok rpc-id
-                                            (obj "task" task-copy
-                                                 "decision" decision
-                                                 "audit" audit-entry)))))))))))))
+                  (when (and committed-p on-commit-ingress commit-values)
+                    (funcall on-commit-ingress commit-values ext))
+                  (let ((res (obj "task" task-copy
+                                  "decision" decision
+                                  "audit" audit-entry
+                                  "committed" (json-bool committed-p))))
+                    (when commit-decision
+                      (setf (gethash "commitDecision" res) commit-decision))
+                    (cons 200 (a2a-jsonrpc-ok rpc-id res)))))))))))))
+
+(defun a2a-dispatch-a2a (service request &key transport on-dispatch-status)
+  (unless (jobject-p request)
+    (return-from a2a-dispatch-a2a (obj "status" "failed" "error" "dispatch request must be an object")))
+  (let ((dispatch-id (jstring request "dispatchId" "")))
+    (when (zerop (length dispatch-id))
+      (return-from a2a-dispatch-a2a (obj "status" "failed" "error" "dispatchId is required")))
+    (let* ((attempt (truncate (or (jnumber request "attempt" nil) 1)))
+           (agent-id (jstring request "agentId" ""))
+           (target-url (let ((explicit (jstring request "targetUrl" "")))
+                         (if (plusp (length explicit))
+                             explicit
+                             (let ((resolved (and (plusp (length agent-id)) (a2a-resolve-agent service agent-id))))
+                               (if (jobject-p resolved) (jstring resolved "url" "") ""))))))
+      (when (zerop (length target-url))
+        (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
+        (return-from a2a-dispatch-a2a
+          (obj "dispatchId" dispatch-id "status" "failed" "error" "agent_directory_unresolved")))
+      (let* ((uuid (a2a-service-instance-uuid service))
+             (preparer (let ((p (jstring request "preparer" ""))) (if (plusp (length p)) p uuid)))
+             (skill (let ((s (jstring request "skill" ""))) (if (plusp (length s)) s "respond")))
+             (prompt (let ((p (jstring request "prompt" ""))) (if (plusp (length p)) p "Execute RealityEngine step")))
+             (context-id (let ((c (jstring request "contextId" "")))
+                           (if (plusp (length c)) c (format nil "re:~a:~a" uuid dispatch-id))))
+             (message-id (format nil "re:~a:~a:~d" uuid dispatch-id attempt))
+             (ext-raw (let ((e (jget request "extension" nil))) (if (jobject-p e) (a2a-deep-copy e) (obj))))
+             (disp-obj (let ((d (jget ext-raw "dispatch" nil))) (if (jobject-p d) d (obj)))))
+        (unless (jget ext-raw "profile" nil)
+          (setf (gethash "profile" ext-raw) (arr "dispatch")))
+        (setf (gethash "instanceUuid" disp-obj) uuid
+              (gethash "dispatchId" disp-obj) dispatch-id
+              (gethash "skill" disp-obj) skill
+              (gethash "preparer" disp-obj) preparer)
+        (multiple-value-bind (ra present-p) (gethash "requiresApproval" request)
+          (when present-p (setf (gethash "requiresApproval" disp-obj) ra)))
+        (setf (gethash "dispatch" ext-raw) disp-obj)
+        (unless (jget ext-raw "context" nil)
+          (setf (gethash "context" ext-raw) (obj "scope" "dispatch" "contextId" context-id)))
+        (when (a2a-contains-forbidden-token-key-p ext-raw)
+          (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
+          (return-from a2a-dispatch-a2a
+            (obj "dispatchId" dispatch-id "status" "failed" "error" "token_in_extension_forbidden")))
+        (let ((pre-decision nil)
+              (open-entry nil)
+              (ask-id nil)
+              (disp nil))
+          (bt:with-lock-held ((a2a-service-lock service))
+            (incf (a2a-service-dispatches-total service))
+            (let* ((s-seq (incf (a2a-service-sequence-counter service)))
+                   (s-clock (obj "instance" uuid "lamport" s-seq "step" s-seq))
+                   (s-payload (obj "request" (obj "requestId" (format nil "~a:start" message-id)
+                                                  "sessionId" dispatch-id
+                                                  "nonce" ""
+                                                  "timestampMs" (now-ms))
+                                   "extension" ext-raw))
+                   (s-dec (obj "hook" "steps/sessionStart"
+                               "disposition" "allow"
+                               "reason" "dispatch-session-start"
+                               "policyDigest" (or (a2a-service-policy-digest service)
+                                                  (make-string 64 :initial-element #\0))
+                               "requestId" (format nil "~a:start" message-id)
+                               "sessionId" dispatch-id
+                               "clock" s-clock)))
+              (setf open-entry (a2a-append-session-audit-locked service dispatch-id "steps/sessionStart" s-payload s-dec s-clock)))
+            (let* ((g-seq (incf (a2a-service-sequence-counter service)))
+                   (g-clock (obj "instance" uuid "lamport" g-seq "step" g-seq))
+                   (g-payload (obj "request" (obj "requestId" message-id
+                                                  "sessionId" dispatch-id
+                                                  "nonce" ""
+                                                  "timestampMs" (now-ms))
+                                   "target" (obj "agentId" agent-id "url" target-url)
+                                   "extension" ext-raw)))
+              (setf pre-decision (a2a-evaluate-policy (a2a-service-policy service)
+                                                      "steps/toolCallRequest"
+                                                      g-payload
+                                                      :clock g-clock
+                                                      :now-ms (now-ms)))
+              (setf disp (jstring pre-decision "disposition" "deny"))
+              (a2a-record-disposition-metric-locked service disp)
+              (setf open-entry (a2a-append-session-audit-locked service dispatch-id "steps/toolCallRequest"
+                                                                g-payload pre-decision g-clock))
+              (when (string= disp "ask")
+                (setf ask-id (format nil "ask-~d" g-seq))
+                (setf (gethash ask-id (a2a-service-asks service))
+                      (obj "askId" ask-id
+                           "dispatchId" dispatch-id
+                           "sessionId" dispatch-id
+                           "hook" "steps/toolCallRequest"
+                           "reason" (jget pre-decision "reason" "")
+                           "requestHash" (jget open-entry "requestHash")
+                           "policyDigest" (jget pre-decision "policyDigest")
+                           "preparer" preparer
+                           "status" "pending"))
+                (push ask-id (a2a-service-ask-order service)))))
+          (cond
+            ((string= disp "deny")
+             (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
+             (obj "dispatchId" dispatch-id
+                  "status" "failed"
+                  "error" (format nil "acs:deny:steps/toolCallRequest:~a" (jstring pre-decision "reason" ""))
+                  "chainHash" (jget open-entry "chainHash")
+                  "decision" pre-decision))
+            ((string= disp "ask")
+             (when on-dispatch-status (funcall on-dispatch-status dispatch-id "parked"))
+             (obj "dispatchId" dispatch-id
+                  "status" "parked"
+                  "askId" ask-id
+                  "chainHash" (jget open-entry "chainHash")
+                  "decision" pre-decision))
+            (t
+             (let* ((rpc-req (obj "jsonrpc" "2.0"
+                                  "id" message-id
+                                  "method" "SendMessage"
+                                  "params" (obj "message" (obj "messageId" message-id
+                                                               "role" "ROLE_USER"
+                                                               "contextId" context-id
+                                                               "parts" (arr (obj "text" prompt))
+                                                               "metadata" (obj +re-a2a-extension-uri+ ext-raw))
+                                                "configuration" (obj))))
+                    (req-headers (list (cons "A2A-Version" "1.0")
+                                       (cons "A2A-Extensions" +re-a2a-extension-uri+)))
+                    (rpc-resp nil)
+                    (transport-err nil))
+               (if transport
+                   (setf rpc-resp (funcall transport target-url req-headers rpc-req))
+                   (let ((re-tls (string-downcase (or (env "RE_TLS" "") ""))))
+                     (when (member re-tls '("on" "true" "1") :test #'string=)
+                       (unless (and (>= (length target-url) 8)
+                                    (string-equal target-url "https://" :end1 8))
+                         (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
+                         (return-from a2a-dispatch-a2a
+                           (obj "dispatchId" dispatch-id
+                                "status" "failed"
+                                "error" "tls_profile_violation: RE_TLS=on refuses plaintext target URL"
+                                "chainHash" (jget open-entry "chainHash"))))
+                       (unless (and (tls-lane-p) (tls-serving-p))
+                         (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
+                         (return-from a2a-dispatch-a2a
+                           (obj "dispatchId" dispatch-id
+                                "status" "failed"
+                                "error" "tls_profile_violation: RE_TLS=on requires RE_TLS_CA, RE_TLS_CERT, and RE_TLS_KEY"
+                                "chainHash" (jget open-entry "chainHash")))))
+                     (let ((rpc-url (if (and (plusp (length target-url))
+                                             (char= (char target-url (1- (length target-url))) #\/))
+                                        (concatenate 'string target-url "a2a")
+                                        (concatenate 'string target-url "/a2a"))))
+                       (handler-case
+                           (setf rpc-resp (http-request-json rpc-url :method :post :payload rpc-req :headers req-headers))
+                         (error (e) (setf transport-err (princ-to-string e)))))))
+               (when transport-err
+                 (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
+                 (return-from a2a-dispatch-a2a
+                   (obj "dispatchId" dispatch-id
+                        "status" "failed"
+                        "error" (format nil "a2a:transport:~a" transport-err)
+                        "chainHash" (jget open-entry "chainHash"))))
+               (let* ((res-obj (and (jobject-p rpc-resp) (jget rpc-resp "result" nil)))
+                      (task-obj (and (jobject-p res-obj) (jget res-obj "task" nil)))
+                      (task-id (if (jobject-p task-obj) (jstring task-obj "id" "") ""))
+                      (out-ctx (if (jobject-p task-obj)
+                                   (let ((c (jstring task-obj "contextId" "")))
+                                     (if (plusp (length c)) c context-id))
+                                   context-id))
+                      (st-obj (and (jobject-p task-obj) (jget task-obj "status" nil)))
+                      (st-str (if (jobject-p st-obj) (jstring st-obj "state" "") ""))
+                      (ledger-status "failed")
+                      (err-msg ""))
+                 (cond
+                   ((not (jobject-p task-obj))
+                    (let ((err-obj (and (jobject-p rpc-resp) (jget rpc-resp "error" nil))))
+                      (setf ledger-status "failed"
+                            err-msg (if (jobject-p err-obj)
+                                        (format nil "a2a:rpc:~a" (jstring err-obj "message" "error"))
+                                        "a2a:invalid-response"))))
+                   ((or (string= st-str "TASK_STATE_COMPLETED") (string= st-str "completed"))
+                    (setf ledger-status "delivered"))
+                   ((or (string= st-str "TASK_STATE_INPUT_REQUIRED") (string= st-str "input-required"))
+                    (setf ledger-status "parked"))
+                   ((or (string= st-str "TASK_STATE_CANCELED") (string= st-str "canceled"))
+                    (setf ledger-status "failed" err-msg "a2a:canceled"))
+                   ((or (string= st-str "TASK_STATE_REJECTED") (string= st-str "rejected"))
+                    (setf ledger-status "failed" err-msg "a2a:rejected"))
+                   (t
+                    (setf ledger-status "failed" err-msg (format nil "a2a:failed:~a" st-str))))
+                 (let ((seal-entry nil))
+                   (bt:with-lock-held ((a2a-service-lock service))
+                     (let* ((r-seq (incf (a2a-service-sequence-counter service)))
+                            (r-clock (obj "instance" uuid "lamport" r-seq "step" r-seq))
+                            (r-payload (obj "request" (obj "requestId" (format nil "~a:result" message-id)
+                                                           "sessionId" dispatch-id
+                                                           "nonce" ""
+                                                           "timestampMs" (now-ms))
+                                            "ledgerStatus" ledger-status))
+                            (r-dec (a2a-evaluate-policy (a2a-service-policy service)
+                                                        "steps/toolCallResult" r-payload
+                                                        :clock r-clock :now-ms (now-ms))))
+                       (a2a-record-disposition-metric-locked service (jstring r-dec "disposition" "deny"))
+                       (setf seal-entry (a2a-append-session-audit-locked service dispatch-id "steps/toolCallResult"
+                                                                         r-payload r-dec r-clock))
+                       (unless (string= (jstring r-dec "disposition" "deny") "allow")
+                         (setf ledger-status "failed" err-msg "acs:deny:steps/toolCallResult"))))
+                   (when on-dispatch-status (funcall on-dispatch-status dispatch-id ledger-status))
+                   (let ((out (obj "dispatchId" dispatch-id
+                                   "status" ledger-status
+                                   "messageId" message-id
+                                   "contextId" out-ctx
+                                   "taskId" task-id
+                                   "chainHash" (jget seal-entry "chainHash")
+                                   "providerReceipt" (obj "externalRunId" task-id
+                                                          "contextId" out-ctx
+                                                          "agentUrl" target-url
+                                                          "chainHash" (jget seal-entry "chainHash")))))
+                     (when (plusp (length err-msg)) (setf (gethash "error" out) err-msg))
+                     (when (jobject-p task-obj) (setf (gethash "task" out) task-obj))
+                     out)))))))))))
+
+(defun a2a-wrap-mcp-call (service session-id mcp-method &key params executor)
+  (let* ((hook (if (string= mcp-method "tools/call")
+                   "steps/toolCallRequest"
+                   (concatenate 'string "protocols/MCP/" mcp-method)))
+         (uuid (a2a-service-instance-uuid service))
+         (p-obj (or params (obj)))
+         (decision nil)
+         (audit-entry nil)
+         (disp nil))
+    (bt:with-lock-held ((a2a-service-lock service))
+      (incf (a2a-service-mcp-calls-total service))
+      (let* ((seq (incf (a2a-service-sequence-counter service)))
+             (clock (obj "instance" uuid "lamport" seq "step" seq))
+             (payload (obj "request" (obj "requestId" (format nil "mcp-~d" seq)
+                                          "sessionId" session-id
+                                          "nonce" ""
+                                          "timestampMs" (now-ms))
+                           "method" mcp-method
+                           "params" p-obj)))
+        (setf decision (a2a-evaluate-policy (a2a-service-policy service) hook payload :clock clock :now-ms (now-ms))
+              disp (jstring decision "disposition" "deny"))
+        (a2a-record-disposition-metric-locked service disp)
+        (setf audit-entry (a2a-append-session-audit-locked service session-id hook payload decision clock))))
+    (if (not (string= disp "allow"))
+        (obj "allowed" +json-false+ "hook" hook "decision" decision "audit" audit-entry)
+        (let ((exec-res (if executor (funcall executor mcp-method p-obj) (obj "ok" t))))
+          (when (string= mcp-method "tools/call")
+            (bt:with-lock-held ((a2a-service-lock service))
+              (let* ((r-seq (incf (a2a-service-sequence-counter service)))
+                     (r-clock (obj "instance" uuid "lamport" r-seq "step" r-seq))
+                     (r-payload (obj "request" (obj "requestId" (format nil "mcp-res-~d" r-seq)
+                                                    "sessionId" session-id
+                                                    "nonce" ""
+                                                    "timestampMs" (now-ms))
+                                     "method" mcp-method))
+                     (r-dec (a2a-evaluate-policy (a2a-service-policy service)
+                                                 "steps/toolCallResult" r-payload
+                                                 :clock r-clock :now-ms (now-ms))))
+                (setf audit-entry (a2a-append-session-audit-locked service session-id "steps/toolCallResult"
+                                                                   r-payload r-dec r-clock)))))
+          (obj "allowed" t "hook" hook "decision" decision "audit" audit-entry "result" exec-res)))))
