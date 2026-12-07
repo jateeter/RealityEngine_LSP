@@ -256,7 +256,7 @@
         (progn
           (sb-posix:setenv "RE_TLS" "on" 1)
           (let ((tls-fail (reality-engine-lsp::a2a-dispatch-a2a
-                           svc (reality-engine-lsp::obj "dispatchId" "disp-tls-fail" "targetUrl" "http://127.0.0.1:8090"))))
+                           svc (reality-engine-lsp::obj "dispatchId" "disp-tls-fail" "targetUrl" "http://a2a-negative.invalid:8090")))) ; insecure-transport: negative-test
             (assert-equal "failed" (reality-engine-lsp::jstring tls-fail "status" "") "K11 fails closed on plaintext URL")
             (assert-true (search "tls_profile_violation" (reality-engine-lsp::jstring tls-fail "error" ""))
                          "K11 reports tls_profile_violation")))
