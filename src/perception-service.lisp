@@ -215,7 +215,9 @@ the whole set sorted by key, per the contract."
   ;; When non-NIL, owned by the perception service and torn down on stop.
   mqtt-bridge
   ;; The PE half of K-lines (RealityEngine_CI#603): the composition recorder.
-  (isre nil))
+  (isre nil)
+  ;; K2 / K7 / K8 A2A Framework service (RealityEngine_CI re-a2a-v0.1, #238, #218).
+  (a2a nil))
 
 (defun make-perception-state-from-config (&key dimension reality-url localai-url localai-machine-dir)
   (make-perception-state
@@ -2847,6 +2849,42 @@ running loop, starts one timer, and returns the interval it runs at."
    (make-route "GET" "/api/integrations/status" (lambda (_ body query)
                                                   (declare (ignore _ body query))
                                                   (json-response (actor-ask actor #'integrations-status-json))))
+   (make-route "GET" "/.well-known/agent-card.json"
+               (lambda (_ body query)
+                 (declare (ignore _ body query))
+                 (let* ((svc (actor-ask actor #'perception-state-a2a))
+                        (host (hunchentoot:header-in* :host))
+                        (base-url (and host (plusp (length host)) (format nil "https://~a" host))))
+                   (json-response (a2a-agent-card-json svc base-url)))))
+   (make-route "POST" "/a2a"
+               (lambda (_ body query)
+                 (declare (ignore _ query))
+                 (let* ((svc (actor-ask actor #'perception-state-a2a))
+                        (headers (hunchentoot:headers-in*))
+                        (cb (lambda (d-id st-str)
+                              (actor-ask actor (lambda (state)
+                                                 (update-dispatch-record state d-id (obj "status" st-str))))))
+                        (res (a2a-handle-rpc svc headers body :on-dispatch-status cb)))
+                   (json-response (cdr res) (car res)))))
+   (make-route "GET" "/api/integrations/a2a/status"
+               (lambda (_ body query)
+                 (declare (ignore _ body query))
+                 (let ((svc (actor-ask actor #'perception-state-a2a)))
+                   (json-response (a2a-status-json svc)))))
+   (make-route "GET" "/api/integrations/a2a/asks"
+               (lambda (_ body query)
+                 (declare (ignore _ body))
+                 (let ((svc (actor-ask actor #'perception-state-a2a)))
+                   (json-response (a2a-list-asks svc (gethash "status" query))))))
+   (make-route "POST" "/api/integrations/a2a/asks/:id"
+               (lambda (params body query)
+                 (declare (ignore query))
+                 (let* ((svc (actor-ask actor #'perception-state-a2a))
+                        (cb (lambda (d-id st-str)
+                              (actor-ask actor (lambda (state)
+                                                 (update-dispatch-record state d-id (obj "status" st-str))))))
+                        (res (a2a-resolve-ask svc (gethash "id" params) body :on-dispatch-status cb)))
+                   (json-response (cdr res) (car res)))))
    (make-route "POST" "/api/integrations/completions" (lambda (_ body query)
                                                         (declare (ignore _ query))
                                                         (let ((result (actor-ask actor
@@ -3840,6 +3878,7 @@ registry. Undeliverable: counted, and nothing is started."
                                                    :localai-machine-dir localai-machine-dir))
          (actor (state-actor "perception-service" state)))
     (setf (perception-state-isre state) (make-engine-isre-recorder (participant-clock-uuid *pe-clock*)))
+    (setf (perception-state-a2a state) (make-a2a-service-from-env (participant-clock-uuid *pe-clock*) :port port))
     (let ((rec (perception-state-isre state))) (kstore-refresh-warnings (isr-store rec) (isre-controls rec)))
     (load-integrations-config state)
     ;; The frame starter's RE and its role at boot (PE_FRAME_STARTER,
