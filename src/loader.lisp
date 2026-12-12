@@ -144,11 +144,14 @@
 
 (defun parse-vector-element (item)
   (cond
-    ((numberp item) (make-vector-element :value item :comparator nil :threshold nil))
+    ((numberp item) (make-vector-element :value item :comparator nil :threshold nil
+                                         :dont-care (= item +dont-care-symbol+)))
     ((jobject-p item)
-     (make-vector-element :value (or (jnumber item "value" 0.0d0) 0.0d0)
-                          :comparator (jstring item "comparatorType" nil)
-                          :threshold (jnumber item "threshold" nil)))
+     (let ((value (or (jnumber item "value" 0.0d0) 0.0d0)))
+       (make-vector-element :value value
+                            :comparator (jstring item "comparatorType" nil)
+                            :threshold (jnumber item "threshold" nil)
+                            :dont-care (= value +dont-care-symbol+))))
     (t (make-vector-element :value 0.0d0))))
 
 (defun parse-output-vector (item)
@@ -259,13 +262,43 @@ from a request body with no machine in scope."
 ;; harnesses) pass `:strict-sta t` explicitly.
 (define-condition ces-not-disjoint (error)
   ((machine :initarg :machine :reader ces-not-disjoint-machine)
-   (events :initarg :events :reader ces-not-disjoint-events))
+   (events :initarg :events :reader ces-not-disjoint-events)
+   ;; Which interning refusal: every one answers the same way (DONT-CARE-MISUSE).
+   (error-text :initarg :error-text :initform "CESs are not disjoint" :reader ces-not-disjoint-error))
   (:report (lambda (c stream)
-             (format stream "~a: CESs are not disjoint: ~{~a~^, ~}"
-                     (ces-not-disjoint-machine c) (ces-not-disjoint-events c))))
+             (format stream "~a: ~a: ~{~a~^, ~}"
+                     (ces-not-disjoint-machine c) (ces-not-disjoint-error c) (ces-not-disjoint-events c))))
   (:documentation "A machine is interned only if its CESs are disjoint (SURFACE_SPEC
 \"CESs are disjoint\"): within one sequence an event id appears once, and every
 nextEventIds entry names an event of its own sequence."))
+
+(define-condition dont-care-misuse (ces-not-disjoint)
+  ()
+  (:default-initargs :error-text "don't-care symbol misused")
+  (:documentation "SURFACE_SPEC \"A machine's alphabets\": an element {\"value\": -1} that
+also declares threshold or comparatorType, or -1 in an outputEvents vector.
+Refused exactly like a machine whose CESs are not disjoint."))
+
+(defun dont-care-symbol-p (value)
+  (and (realp value) (= value +dont-care-symbol+)))
+
+(defun dont-care-violations (root)
+  "The ids of the events that misuse the don't-care symbol, sorted and unique."
+  (let ((bad nil))
+    (dolist (sj (jarray-list (or (jget root "sequences") (arr))))
+      (dolist (vj (jarray-list (or (jget sj "events") (arr))))
+        (let ((id (jstring vj "id" "")))
+          (dolist (ej (jarray-list (or (jget vj "elements") (arr))))
+            (when (and (jobject-p ej)
+                       (dont-care-symbol-p (jget ej "value"))
+                       (or (nth-value 1 (gethash "threshold" ej))
+                           (nth-value 1 (gethash "comparatorType" ej))))
+              (pushnew id bad :test #'string=)))
+          (dolist (oj (jarray-list (or (jget vj "outputEvents") (arr))))
+            (when (and (jobject-p oj)
+                       (some #'dont-care-symbol-p (jarray-list (or (jget oj "vector") (arr)))))
+              (pushnew id bad :test #'string=))))))
+    (sort bad #'octets<)))
 
 (defun ces-disjoint-violations (root)
   "The event ids that break disjointness, sorted and unique; nil when ROOT's CESs are disjoint."
@@ -285,7 +318,9 @@ nextEventIds entry names an event of its own sequence."))
     (assert-sta-for-life-safety json))
   (let ((root (if (jobject-p (jget json "machine")) (jget json "machine") json)))
     (let ((bad (ces-disjoint-violations root)))
-      (when bad (error 'ces-not-disjoint :machine (or (jstring root "name" nil) "unnamed") :events bad))))
+      (when bad (error 'ces-not-disjoint :machine (or (jstring root "name" nil) "unnamed") :events bad)))
+    (let ((bad (dont-care-violations root)))
+      (when bad (error 'dont-care-misuse :machine (or (jstring root "name" nil) "unnamed") :events bad))))
   (let* ((root (if (jobject-p (jget json "machine")) (jget json "machine") json))
          ;; The declared form, copied before anything below writes into ROOT
          ;; (inputSequences goes into its metadata), without `id` (#603).

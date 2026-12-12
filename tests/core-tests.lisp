@@ -1999,8 +1999,53 @@ the file; nothing read from inside it."
                record (reality-engine-lsp::obj "text" own) "nemotron-3-nano:4b-mlx" mapping)))
       (assert-true (eq own (reality-engine-lsp::jget p "text")) "a request's own text wins"))))
 
+(defun test-dont-care-and-alphabet-fold ()
+  "SURFACE_SPEC \"A machine's alphabets\" (RealityEngine_CI#1029): {\"value\": -1}
+accepts every input cell before any comparator; misuse is refused like a machine
+that is not disjoint. FOLD_PLACEMENT.md: a chain fold reads each contribution as
+the nearest member of the output alphabet (RealityEngine_Machines#503)."
+  (let* ((m (machine-from-json
+             (reality-engine-lsp::parse-json
+              "{\"version\": \"1.0.0\", \"machine\": {\"name\": \"DC\", \"matchAlgorithm\": \"equals\",
+                \"perceptualMapping\": {\"input\": {\"offset\": 0, \"length\": 2}, \"output\": {\"offset\": 2, \"length\": 2}},
+                \"sequences\": [{\"id\": \"set\", \"events\": [
+                  {\"id\": \"e\", \"isInitial\": true, \"elements\": [{\"value\": 1}, {\"value\": -1}],
+                   \"outputEvents\": [{\"id\": \"o\", \"vector\": [1, 0]}]}]}]}}")
+             "machine-dc"))
+         (event (gethash "e" (reality-engine-lsp::sequence-vectors
+                              (gethash "set" (reality-engine-lsp::machine-sequences m))))))
+    (assert-true (reality-engine-lsp::vector-element-dont-care
+                  (second (reality-engine-lsp::reality-event-elements event)))
+                 "-1 is read as the don't-care symbol")
+    (dolist (override '(nil "equals" "gte" "threshold" "pattern"))
+      (dolist (cell '(0 1 0.5d0 7))
+        (assert-true (reality-engine-lsp::match-reality-event event (list 1 cell) :override override)
+                     (format nil "~a: [1, ~a] matches" override cell)))
+      (assert-true (not (reality-engine-lsp::match-reality-event event (list 0 1) :override override))
+                   (format nil "~a: [0, 1] does not match" override)))
+    (assert-equal '(0 1) (reality-engine-lsp::machine-output-alphabet m) "output alphabet"))
+  (dolist (doc '("{\"version\": \"1.0.0\", \"machine\": {\"name\": \"Bad\", \"sequences\": [{\"id\": \"s\", \"events\": [{\"id\": \"e\", \"isInitial\": true, \"elements\": [{\"value\": -1, \"threshold\": 0.5}]}]}]}}"
+                 "{\"version\": \"1.0.0\", \"machine\": {\"name\": \"Bad\", \"sequences\": [{\"id\": \"s\", \"events\": [{\"id\": \"e\", \"isInitial\": true, \"elements\": [{\"value\": -1, \"comparatorType\": \"equals\"}]}]}]}}"
+                 "{\"version\": \"1.0.0\", \"machine\": {\"name\": \"Bad\", \"sequences\": [{\"id\": \"s\", \"events\": [{\"id\": \"e\", \"isInitial\": true, \"elements\": [{\"value\": 1}], \"outputEvents\": [{\"id\": \"o\", \"vector\": [1, -1]}]}]}]}}"))
+    (let ((refusal (handler-case (progn (machine-from-json (reality-engine-lsp::parse-json doc) "machine-bad") nil)
+                     (reality-engine-lsp::dont-care-misuse (c) c))))
+      (assert-true refusal "misuse is refused")
+      (assert-equal "don't-care symbol misused" (reality-engine-lsp::ces-not-disjoint-error refusal) "refusal error")
+      (assert-equal '("e") (reality-engine-lsp::ces-not-disjoint-events refusal) "refusal events")))
+  (machine-from-json (reality-engine-lsp::parse-json "{\"version\": \"1.0.0\", \"machine\": {\"name\": \"Ok\", \"sequences\": [{\"id\": \"s\", \"events\": [{\"id\": \"e\", \"isInitial\": true, \"elements\": [{\"value\": -1.0, \"metadata\": {}}]}]}]}}") "machine-ok")
+  (let ((ifrs '(0 1/2 1)))
+    (assert-equal '(0.5d0 0d0 0d0 0d0)
+                  (reality-engine-lsp::fold-output-vectors '((0.5d0 0 0 0)) "join" :alphabet ifrs) "one CES")
+    (assert-equal '(0.5d0 1d0 0d0 0d0)
+                  (reality-engine-lsp::fold-output-vectors '((0.5d0 0 0 0) (0 1 0 0)) "join" :alphabet ifrs) "both CESs")
+    (assert-equal '(1d0) (reality-engine-lsp::fold-output-vectors '((0.75d0)) "join" :alphabet ifrs) "tie to the larger")
+    (assert-equal '(1d0 1d0 3d0 0d0)
+                  (reality-engine-lsp::fold-output-vectors '((1 0 2.9999999996d0 -1) (1 1 1)) "join" :alphabet '(0 1 2 3))
+                  "integer alphabet")))
+
 (defun run-tests ()
   (test-pick-order-by-id)
+  (test-dont-care-and-alphabet-fold)
   (test-json-list-is-a-file-catalog)
   (test-threshold-round-trip)
   (test-openai-route-local-default)
