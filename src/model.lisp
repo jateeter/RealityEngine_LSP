@@ -10,7 +10,13 @@
 ;; (RealityEngine_CI#158). The two live side by side because that is the point
 ;; at which they are confused.
 (defstruct mapping input output bits-per-element output-alphabet-top)
-(defstruct vector-element value comparator threshold)
+;; DONT-CARE is the don't-care symbol {"value": -1} (SURFACE_SPEC "A machine's
+;; alphabets", RealityEngine_CI#1029): not a letter of the input alphabet, it
+;; accepts every input cell before any comparator is chosen.
+(defstruct vector-element value comparator threshold (dont-care nil))
+
+(defconstant +dont-care-symbol+ -1
+  "The element value that stands for \"any value\".")
 (defstruct output-vector id vector metadata timestamp provenance)
 (defstruct reality-event
   id elements initial-p active-p match-algorithm metadata next-ids output-vectors just-matched-p predecessor-chain)
@@ -168,6 +174,27 @@ negatives."
             (floor (+ (rational value) 1/2))
             0))))
 
+(defun mv-cell-member (cell alphabet)
+  "CELL read as a member of the output chain.
+
+With ALPHABET — the machine's output alphabet as exact rationals, 0 first,
+ascending — the member is the nearest letter, a tie going to the larger
+(RealityEngine_CI docs/FOLD_PLACEMENT.md, RealityEngine_Machines#503). IFRS
+declares {0, 0.5, 1}; reading its 0.5 as the integer 1 presented a value the
+machine never asserted. An integer alphabet gives the same member as
+MV-CELL-INTEGER. Without one, MV-CELL-INTEGER. The comparison is in exact
+rationals, so no float rounding takes part in choosing the member."
+  (if (null alphabet)
+      (mv-cell-integer cell)
+      (let ((value (if (null cell) 0d0 (coerce cell 'double-float))))
+        (if (not (plusp value))
+            0
+            (let ((x (rational value))
+                  (best (first alphabet)))
+              (dolist (member (rest alphabet) best)
+                (when (<= (abs (- member x)) (abs (- best x)))
+                  (setf best member))))))))
+
 (defun mv-select-nth (buffer size index)
   "Return the INDEX-th smallest of BUFFER[0..SIZE), partitioning BUFFER in place.
 
@@ -241,7 +268,7 @@ simple-vector of N conses for the whole fold."
                         1.0d0
                         0.0d0)))))
 
-(defun fold-output-vectors-mv (vectors n width name chain-top)
+(defun fold-output-vectors-mv (vectors n width name chain-top &optional alphabet)
   "Fold with the multi-valued transformation NAME over the chain {0..CHAIN-TOP}.
 
 Per cell, over a collection of N contributions:
@@ -285,7 +312,9 @@ cell; DRAIN does that and nothing else."
          ;; about a fallback.
          (threshold (if chain-top (* chain-top (1- n)) 0))
          (buffer (when (eq operation :discrete-median)
-                   (make-array n :element-type 'fixnum)))
+                   (if alphabet
+                       (make-array n)
+                       (make-array n :element-type 'fixnum))))
          (median-index (floor (1- n) 2)))
     (macrolet ((next (position)
                  ;; Read the current cell of contribution POSITION and advance
@@ -295,7 +324,7 @@ cell; DRAIN does that and nothing else."
                  `(let* ((%p ,position)
                          (%cell (svref cursors %p)))
                     (setf (svref cursors %p) (cdr %cell))
-                    (mv-cell-integer (car %cell))))
+                    (mv-cell-member (car %cell) alphabet)))
                (drain (from)
                  `(loop for %i from ,from below n
                         do (setf (svref cursors %i) (cdr (svref cursors %i))))))
@@ -363,7 +392,7 @@ cell; DRAIN does that and nothing else."
                         (mv-select-nth buffer n median-index)))
                      'double-float)))))
 
-(defun fold-output-vectors (vectors transformation &key chain-top)
+(defun fold-output-vectors (vectors transformation &key chain-top alphabet)
   "Fold VECTORS — a machine's collection of potential outputs — into one.
 
 An n-input transformation applied to the whole collection at once, not a chain
@@ -393,7 +422,7 @@ is a positive claim about every cell."
       (cond
         ((mv-fold-refuses-p name chain-top) nil)
         ((mv-output-merge-p name)
-         (fold-output-vectors-mv vectors n width name chain-top))
+         (fold-output-vectors-mv vectors n width name chain-top alphabet))
         (t (fold-output-vectors-boolean vectors n width name))))))
 
 (defun machine-chain-top (machine)
@@ -406,6 +435,22 @@ transformation ignores k, and the two that need it refuse without it rather
 than guessing (MV-FOLD-REFUSES-P)."
   (let ((mapping (machine-mapping machine)))
     (and mapping (mapping-output-alphabet-top mapping))))
+
+(defun machine-output-alphabet (machine)
+  "MACHINE's output alphabet as a chain: every value of its outputEvents
+vectors, with 0, as exact rationals, ascending and unique (RealityEngine_CI
+docs/FOLD_PLACEMENT.md)."
+  (let ((members (list 0)))
+    (when (machine-sequences machine)
+      (loop for sequence being the hash-values of (machine-sequences machine)
+            do (loop for event being the hash-values of (sequence-vectors sequence)
+                     do (dolist (output (reality-event-output-vectors event))
+                          (dolist (value (output-vector-vector output))
+                            (when (realp value)
+                              (let ((v (coerce value 'double-float)))
+                                (unless (sb-ext:float-nan-p v)
+                                  (pushnew (rational v) members :test #'=)))))))))
+    (sort members #'<)))
 
 ;; One completed Reality Event, carrying the sequence that completed it. The
 ;; machine's collection of potential outputs is a list of these, and the fold
@@ -653,6 +698,11 @@ VECTOR-MATCH-ALGORITHM was previously not consulted at all -- the fallback was
 the literal \"gte\" -- so a machine declaring \"matchAlgorithm\": \"equals\"
 was evaluated with the weaker predicate no matter what the loader recorded
 (RealityEngine_LSP#31)."
+  (when (vector-element-dont-care element)
+    ;; Decided before any comparator: the element's, the machine's
+    ;; matchAlgorithm and an override all do not apply. The graded score is
+    ;; outside the match contract; a don't care counts as a full match.
+    (return-from match-element (values t 1.0d0)))
   (let* ((type (comparator-name (or override
                                     (vector-element-comparator element)
                                     vector-match-algorithm
@@ -900,7 +950,8 @@ was evaluated with the weaker predicate no matter what the loader recorded
              (merged-output (fold-output-vectors
                              (mapcar #'pending-output-values pending-outputs)
                              (machine-output-merge-transformation machine)
-                             :chain-top (machine-chain-top machine))))
+                             :chain-top (machine-chain-top machine)
+                             :alphabet (machine-output-alphabet machine))))
         (make-transition-result
          :bus-outputs bus-outputs
          :input-vector input

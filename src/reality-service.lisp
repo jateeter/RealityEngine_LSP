@@ -3548,7 +3548,7 @@ off the step path, held under its digest."
                           (list :respond 200 (obj "success" t "machine" (machine-name live)
                                                   "from" (declared-digest live) "digest" digest))))))
              (ces-not-disjoint (c)
-               (list :respond 422 (obj "error" "CESs are not disjoint" "machine" (ces-not-disjoint-machine c)
+               (list :respond 422 (obj "error" (ces-not-disjoint-error c) "machine" (ces-not-disjoint-machine c)
                                        "events" (vectorize (ces-not-disjoint-events c)))))
              (error (e) (list :respond 400 (obj "error" (princ-to-string e)))))))))
 
@@ -3632,7 +3632,7 @@ its block held by a machine that no longer exists."
 
 (defun not-disjoint-response (c)
   "SURFACE_SPEC \"CESs are disjoint\": nothing is interned."
-  (json-response (obj "error" "CESs are not disjoint" "machine" (ces-not-disjoint-machine c)
+  (json-response (obj "error" (ces-not-disjoint-error c) "machine" (ces-not-disjoint-machine c)
                       "events" (vectorize (ces-not-disjoint-events c)))
                  422))
 
