@@ -410,15 +410,16 @@ fold (RealityEngine_CI docs/FOLD_PLACEMENT.md)."
   (mapcar (lambda (v) (mapcar #'binary-cell v)) vectors))
 
 (defun fold-binary-columns (vectors width name chain-top)
-  "Each cell folded over the contributions that do not abstain (read -1), and -1
-where every one abstains. A contribution reads 0 past its end. NIL when a
+  "Each cell folded over the contributions that do not abstain (read -1), and 0
+where every one abstains: -1 is a reading, never a value, since it is in no
+output alphabet. A contribution reads 0 past its end. NIL when a
 column's fold refuses."
   (loop for i below width
         for column = (loop for v in vectors
                            for x = (if (< i (length v)) (nth i v) 0d0)
                            unless (eql x +dont-care+) collect (list x))
         collect (if (null column)
-                    +dont-care+
+                    0d0
                     (let ((folded (cond
                                     ((mv-fold-refuses-p name chain-top) nil)
                                     ((mv-output-merge-p name)
