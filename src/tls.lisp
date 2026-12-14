@@ -22,7 +22,11 @@
 ;; bytes in the CertificateRequest, and LibreSSL's TLS 1.3 client rejects it as a
 ;; decode_error: macOS's /usr/bin/curl could reach every voter but LSP. These are
 ;; the 10 Go sends, which every client accepts; the suite PKI issues ECDSA P-384.
-;; The transport profile names no list yet; when it does, this follows it.
+;; The list is the transport profile's asset library entry, kept in the
+;; localAssetStorageStack lifecycle (lifecycle/library/transport-profile/
+;; signature-algorithms.json; owner, 2026-12-14). Change it there first:
+;; RealityEngine_CI scripts/check-transport-signatures.py fails this constant
+;; when it is not that entry's `openssl` string.
 (defparameter +tls-signature-algorithms+
   "ECDSA+SHA256:ECDSA+SHA384:ECDSA+SHA512:ed25519:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:RSA+SHA256:RSA+SHA384:RSA+SHA512")
 
