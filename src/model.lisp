@@ -9,7 +9,10 @@
 ;; k=15 and yield 14 — a value outside the machine's own alphabet
 ;; (RealityEngine_CI#158). The two live side by side because that is the point
 ;; at which they are confused.
-(defstruct mapping input output bits-per-element output-alphabet-top)
+(defstruct mapping input output bits-per-element output-alphabet-top
+  ;; "alphabet" or "binary", held only when declared (RealityEngine_CI
+  ;; docs/FOLD_PLACEMENT.md, "How a contribution is read").
+  output-cell-read)
 ;; DONT-CARE is the don't-care symbol {"value": -1} (SURFACE_SPEC "A machine's
 ;; alphabets", RealityEngine_CI#1029): not a letter of the input alphabet, it
 ;; accepts every input cell before any comparator is chosen.
@@ -392,7 +395,16 @@ cell; DRAIN does that and nothing else."
                         (mv-select-nth buffer n median-index)))
                      'double-float)))))
 
-(defun fold-output-vectors (vectors transformation &key chain-top alphabet)
+(defun binary-cells (vectors)
+  "The binary read of each contribution: 0 when x < 0.5, else 1. The comparison
+is strict, so 0.5 reads 1 (RealityEngine_CI docs/FOLD_PLACEMENT.md)."
+  (mapcar (lambda (v) (mapcar (lambda (x) (if (and (realp x) (>= x 0.5d0)) 1d0 0d0)) v)) vectors))
+
+(defun machine-binary-read-p (machine)
+  (let ((mapping (machine-mapping machine)))
+    (and mapping (equal (mapping-output-cell-read mapping) "binary"))))
+
+(defun fold-output-vectors (vectors transformation &key chain-top alphabet binary)
   "Fold VECTORS — a machine's collection of potential outputs — into one.
 
 An n-input transformation applied to the whole collection at once, not a chain
@@ -419,6 +431,12 @@ is a positive claim about every cell."
     (let ((n (length vectors))
           (width (reduce #'max vectors :key #'length :initial-value 0))
           (name (output-merge-name transformation)))
+      ;; BINARY: every contribution is read as 0 or 1 before any fold, the
+      ;; Boolean gates included (docs/FOLD_PLACEMENT.md, "How a contribution is
+      ;; read").
+      (when binary
+        (setf vectors (binary-cells vectors)
+              alphabet nil))
       (cond
         ((mv-fold-refuses-p name chain-top) nil)
         ((mv-output-merge-p name)
@@ -495,6 +513,9 @@ docs/FOLD_PLACEMENT.md)."
         ;; that lost k would silently refuse the fold its original performed.
         (when (mapping-output-alphabet-top mapping)
           (setf (jget out "outputAlphabetTop") (mapping-output-alphabet-top mapping)))
+        ;; Reported only when declared, and as declared.
+        (when (mapping-output-cell-read mapping)
+          (setf (jget out "outputCellRead") (mapping-output-cell-read mapping)))
         out)
       +json-null+))
 
@@ -951,7 +972,8 @@ was evaluated with the weaker predicate no matter what the loader recorded
                              (mapcar #'pending-output-values pending-outputs)
                              (machine-output-merge-transformation machine)
                              :chain-top (machine-chain-top machine)
-                             :alphabet (machine-output-alphabet machine))))
+                             :alphabet (machine-output-alphabet machine)
+                             :binary (machine-binary-read-p machine))))
         (make-transition-result
          :bus-outputs bus-outputs
          :input-vector input

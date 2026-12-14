@@ -4377,7 +4377,7 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
                                                                                  (when machine
                                                                                    (transition-result-json
                                                                                     (process-machine-input
-                                                                                     (machine-from-json (machine-json machine :full t))
+                                                                                     (machine-from-json (machine-json machine :full t) nil :warn nil)
                                                                                      (numbers-from-json (jget body "inputEvent"))))))))))
                                                       (if result (json-response result) (error-response "Machine not found" 404)))))
      (make-route "POST" "/api/machines/:id/whatif-universal" (lambda (params body query)
@@ -4387,7 +4387,7 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
                                                                                          (let ((machine (gethash (gethash "id" params)
                                                                                                                  (reality-state-machines state))))
                                                                                            (when (and machine (machine-mapping machine))
-                                                                                             (let* ((copy (machine-from-json (machine-json machine :full t)))
+                                                                                             (let* ((copy (machine-from-json (machine-json machine :full t) nil :warn nil))
                                                                                                     (input (extract-region
                                                                                                             (numbers-from-json (jget body "universalInputSpace"))
                                                                                                             (mapping-input (machine-mapping copy)))))
@@ -4564,7 +4564,7 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
                                                                                        (when machine
                                                                                          (let* ((cp-id (make-id "checkpoint"))
                                                                                                 (label (or (jstring body "label" nil) "checkpoint"))
-                                                                                                (clone (machine-from-json (machine-json machine :full t)))
+                                                                                                (clone (machine-from-json (machine-json machine :full t) nil :warn nil))
                                                                                                 (cp (obj "id" cp-id "label" label
                                                                                                          "timestamp" (now-ms) "machine" clone))
                                                                                                 (cps (reality-state-checkpoints state))

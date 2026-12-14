@@ -2043,9 +2043,48 @@ the nearest member of the output alphabet (RealityEngine_Machines#503)."
                   (reality-engine-lsp::fold-output-vectors '((1 0 2.9999999996d0 -1) (1 1 1)) "join" :alphabet '(0 1 2 3))
                   "integer alphabet")))
 
+(defun cell-read-machine (read)
+  (reality-engine-lsp::parse-json
+   (format nil "{\"version\": \"1.0.0\", \"machine\": {\"name\": \"R\", \"perceptualMapping\": {\"input\": {\"offset\": 0, \"length\": 1}, \"output\": {\"offset\": 1, \"length\": 1}~a}, \"sequences\": [{\"id\": \"s\", \"events\": [{\"id\": \"e\", \"isInitial\": true, \"elements\": [{\"value\": 1}], \"outputEvents\": [{\"id\": \"o\", \"vector\": [0.5]}]}]}]}}" read)))
+
+(defun test-cell-read-and-comparator-names ()
+  "FOLD_PLACEMENT.md \"How a contribution is read\"; SURFACE_SPEC 1.6.0 \"The
+comparator names, and what a load does with any other\"."
+  (flet ((bin (vectors name) (reality-engine-lsp::fold-output-vectors vectors name :alphabet '(0 1/2 1) :binary t)))
+    (assert-equal '(1d0 0d0 0d0 1d0) (bin '((0.5d0 0.49999d0 0 1)) "join") "0.5 reads 1 (strict <)")
+    (assert-equal '(1d0 1d0 0d0 0d0) (bin '((0.5d0 0 0 0) (0 1 0 0)) "join") "join over two")
+    (assert-equal '(0d0 1d0 0d0 0d0) (bin '((0.3d0 0.5d0 0 0)) "or") "or counts only a high cell")
+    (assert-equal '(1d0 0d0) (bin '((0.5d0 0.4d0) (1 1)) "and") "and")
+    (assert-equal '(1d0 0d0) (reality-engine-lsp::fold-output-vectors '((2 0)) "join" :alphabet '(0 2) :binary t)
+                  "a wide alphabet collapses to 1"))
+  (let ((absent (machine-from-json (cell-read-machine "") "machine-r"))
+        (binary (machine-from-json (cell-read-machine ", \"outputCellRead\": \"binary\"") "machine-r"))
+        (alphabet (machine-from-json (cell-read-machine ", \"outputCellRead\": \"alphabet\"") "machine-r")))
+    (assert-true (not (reality-engine-lsp::machine-binary-read-p absent)) "absent reads the alphabet")
+    (assert-true (null (nth-value 1 (gethash "outputCellRead" (reality-engine-lsp::mapping-json (reality-engine-lsp::machine-mapping absent)))))
+                 "absent is not reported")
+    (assert-true (reality-engine-lsp::machine-binary-read-p binary) "binary declared")
+    (assert-equal "binary" (gethash "outputCellRead" (reality-engine-lsp::mapping-json (reality-engine-lsp::machine-mapping binary))) "binary reported")
+    (assert-true (not (reality-engine-lsp::machine-binary-read-p alphabet)) "alphabet declared")
+    (assert-equal "alphabet" (gethash "outputCellRead" (reality-engine-lsp::mapping-json (reality-engine-lsp::machine-mapping alphabet))) "alphabet reported"))
+  (dolist (bad '("\"Binary\"" "\"round\"" "1" "null"))
+    (assert-true (handler-case (progn (machine-from-json (cell-read-machine (format nil ", \"outputCellRead\": ~a" bad)) "machine-r") nil)
+                   (error () t))
+                 (format nil "~a is refused" bad)))
+  (assert-equal '("comparator warning: machine W: matchAlgorithm \"Custom\" is not implemented; matched as equals"
+                  "comparator warning: machine W: comparatorType \"exact\" is unknown; matched as gte"
+                  "comparator warning: machine W: comparatorType \"fuzzy\" is unknown; matched as gte")
+                (reality-engine-lsp::comparator-warnings
+                 (reality-engine-lsp::parse-json "{\"name\": \"W\", \"matchAlgorithm\": \"Custom\", \"sequences\": [{\"id\": \"s\", \"events\": [{\"id\": \"a\", \"isInitial\": true, \"elements\": [{\"value\": 1, \"comparatorType\": \"exact\"}, {\"value\": 1, \"comparatorType\": \"fuzzy\"}, {\"value\": 1, \"comparatorType\": \"exact\"}, {\"value\": 1, \"comparatorType\": \"EQUALS\"}]}]}]}"))
+                "comparator warnings")
+  (let* ((g (machine-from-json (reality-engine-lsp::parse-json "{\"version\": \"1.0.0\", \"machine\": {\"name\": \"G\", \"matchAlgorithm\": \"equals\", \"sequences\": [{\"id\": \"s\", \"events\": [{\"id\": \"a\", \"isInitial\": true, \"elements\": [{\"value\": 1, \"comparatorType\": \"fuzzy\"}]}]}]}}") "machine-g"))
+         (event (gethash "a" (reality-engine-lsp::sequence-vectors (gethash "s" (reality-engine-lsp::machine-sequences g))))))
+    (assert-true (reality-engine-lsp::match-reality-event event (list 0.7d0)) "an unknown name matches as gte")))
+
 (defun run-tests ()
   (test-pick-order-by-id)
   (test-dont-care-and-alphabet-fold)
+  (test-cell-read-and-comparator-names)
   (test-json-list-is-a-file-catalog)
   (test-threshold-round-trip)
   (test-openai-route-local-default)
