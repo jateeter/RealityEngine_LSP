@@ -30,7 +30,13 @@ VECTOR_DIMENSION="${VECTOR_DIMENSION:-7680}"
 # allocation is response serialization: with a large resident corpus each
 # POST /api/perceive answers ~600 KB, and a contract sweep issues thousands.
 # This is a reservation ceiling, not committed memory.
-SBCL_DYNAMIC_SPACE_SIZE="${SBCL_DYNAMIC_SPACE_SIZE:-8192}"
+# The number is declared once, in the Makefile, which also bakes it into the
+# built image (RealityEngine_LSP#191).
+SBCL_DYNAMIC_SPACE_SIZE="${SBCL_DYNAMIC_SPACE_SIZE:-$(awk '/^SBCL_DYNAMIC_SPACE_SIZE[[:space:]]*\?=/ {print $NF; exit}' "$ROOT_DIR/Makefile")}"
+if ! [[ "$SBCL_DYNAMIC_SPACE_SIZE" =~ ^[0-9]+$ ]]; then
+  echo "SBCL_DYNAMIC_SPACE_SIZE is not set and the Makefile declares no number for it" >&2
+  exit 1
+fi
 MACHINES_DIR="${MACHINES_DIR:-../RealityEngine_Machines/machines}"
 RE_LOAD_MACHINES="${RE_LOAD_MACHINES:-1}"
 LOCAL_AI_API_URL="${LOCAL_AI_API_URL:-http://localhost:4000}"
