@@ -17,9 +17,19 @@
 (defparameter +tls-profile-suites+ "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256")
 (defparameter +tls-profile-groups-pq+ "X25519MLKEM768:X25519:secp384r1")
 (defparameter +tls-profile-groups-fallback+ "X25519:secp384r1")
+;; Signature schemes, set rather than inherited (RealityEngine_LSP#245). OpenSSL
+;; 3.5+'s default list is 33 schemes (ML-DSA, SLH-DSA, brainpool, SM2...), 66
+;; bytes in the CertificateRequest, and LibreSSL's TLS 1.3 client rejects it as a
+;; decode_error: macOS's /usr/bin/curl could reach every voter but LSP. These are
+;; the 10 Go sends, which every client accepts; the suite PKI issues ECDSA P-384.
+;; The transport profile names no list yet; when it does, this follows it.
+(defparameter +tls-signature-algorithms+
+  "ECDSA+SHA256:ECDSA+SHA384:ECDSA+SHA512:ed25519:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:RSA+SHA256:RSA+SHA384:RSA+SHA512")
 
 ;; OpenSSL ctrl codes (ssl.h) and flags.
 (defconstant +ssl-ctrl-set-groups-list+ 92)
+(defconstant +ssl-ctrl-set-sigalgs-list+ 98)
+(defconstant +ssl-ctrl-set-client-sigalgs-list+ 102)
 (defconstant +ssl-ctrl-set-max-proto-version+ 124)
 (defconstant +ssl-verify-fail-if-no-peer-cert+ 2)
 (defconstant +x509-v-flag-crl-check+ 4)
@@ -49,6 +59,12 @@
     (tls-fail "cannot pin TLS 1.3"))
   (unless (eql 1 (cffi:foreign-funcall "SSL_CTX_set_ciphersuites" :pointer ctx :string +tls-profile-suites+ :int))
     (tls-fail "cannot set the profile's cipher suites"))
+  ;; The schemes this end signs with and accepts, and (client sigalgs) the ones
+  ;; a server's CertificateRequest advertises.
+  (cffi:with-foreign-string (s +tls-signature-algorithms+)
+    (unless (and (eql 1 (ssl-ctx-ctrl ctx +ssl-ctrl-set-sigalgs-list+ 0 s))
+                 (eql 1 (ssl-ctx-ctrl ctx +ssl-ctrl-set-client-sigalgs-list+ 0 s)))
+      (tls-fail "cannot set the signature algorithms")))
   (flet ((try (groups)
            (cffi:with-foreign-string (s groups)
              (eql 1 (ssl-ctx-ctrl ctx +ssl-ctrl-set-groups-list+ 0 s)))))
