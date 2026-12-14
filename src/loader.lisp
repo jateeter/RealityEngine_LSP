@@ -253,7 +253,49 @@ from a request body with no machine in scope."
                   ;; and the fold refuses rather than folding at a nonsense k.
                   :output-alphabet-top (let ((k (jnumber item "outputAlphabetTop" nil)))
                                          (when (and k (>= (truncate k) 1))
-                                           (truncate k))))))
+                                           (truncate k)))
+                  ;; Checked by OUTPUT-CELL-READ-ERROR before the machine is made.
+                  :output-cell-read (nth-value 0 (gethash "outputCellRead" item)))))
+
+(defun output-cell-read-error (root)
+  "A refusal message when ROOT's perceptualMapping declares an outputCellRead
+other than alphabet or binary; nil otherwise (docs/FOLD_PLACEMENT.md)."
+  (let ((pm (jget root "perceptualMapping")))
+    (when (jobject-p pm)
+      (multiple-value-bind (read present) (gethash "outputCellRead" pm)
+        (when (and present (not (member read '("alphabet" "binary") :test #'equal)))
+          (format nil "~a: outputCellRead ~a is not alphabet or binary"
+                  (or (jstring root "name" nil) "unnamed") (json-stringify read)))))))
+
+(defun comparator-warnings (root)
+  "The load's comparator warnings for the machine object ROOT (SURFACE_SPEC
+1.6.0, \"The comparator names, and what a load does with any other\"): one line
+per distinct (field, name) that is not one of the four implemented comparators,
+matchAlgorithm first, then comparatorType names in code-point order."
+  (flet ((reason (name)
+           (let ((v (string-downcase name)))
+             (cond ((member v '("gte" "equals" "threshold" "pattern") :test #'string=) nil)
+                   ((string= v "custom") "is not implemented; matched as equals")
+                   (t "is unknown; matched as gte")))))
+    (let ((machine-name (or (jstring root "name" nil) "unnamed"))
+          (out nil)
+          (names nil))
+      (let ((algo (jstring root "matchAlgorithm" nil)))
+        (when (and algo (reason algo))
+          (push (format nil "comparator warning: machine ~a: matchAlgorithm ~a ~a"
+                        machine-name (json-stringify algo) (reason algo))
+                out)))
+      (dolist (sj (jarray-list (or (jget root "sequences") (arr))))
+        (dolist (vj (jarray-list (or (jget sj "events") (arr))))
+          (dolist (ej (jarray-list (or (jget vj "elements") (arr))))
+            (let ((name (and (jobject-p ej) (jstring ej "comparatorType" nil))))
+              (when (and name (reason name))
+                (pushnew name names :test #'string=))))))
+      (dolist (name (sort names #'octets<))
+        (push (format nil "comparator warning: machine ~a: comparatorType ~a ~a"
+                      machine-name (json-stringify name) (reason name))
+              out))
+      (nreverse out))))
 
 ;; STA strictness defaults to NIL — matches AI's MachineLoader.loadFromJSON
 ;; (`options.strictSta` opt-in) and C++'s `LoadOptions{strictSta=false}` so
@@ -313,10 +355,17 @@ Refused exactly like a machine whose CESs are not disjoint."))
             (unless (member n own :test #'string=) (pushnew n bad :test #'string=))))))
     (sort bad #'octets<)))
 
-(defun machine-from-json (json &optional forced-id &key (strict-sta nil))
+(defun machine-from-json (json &optional forced-id &key (strict-sta nil) (warn t))
+  "WARN nil is for a copy of a machine this engine already interned, which
+logged its comparator warnings when it was loaded."
   (when strict-sta
     (assert-sta-for-life-safety json))
   (let ((root (if (jobject-p (jget json "machine")) (jget json "machine") json)))
+    (let ((refusal (output-cell-read-error root)))
+      (when refusal (error "~a" refusal)))
+    (when warn
+      (dolist (line (comparator-warnings root))
+        (format *error-output* "~&~a~%" line)))
     (let ((bad (ces-disjoint-violations root)))
       (when bad (error 'ces-not-disjoint :machine (or (jstring root "name" nil) "unnamed") :events bad)))
     (let ((bad (dont-care-violations root)))
