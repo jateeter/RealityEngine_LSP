@@ -2055,6 +2055,13 @@ comparator names, and what a load does with any other\"."
     (assert-equal '(1d0 1d0 0d0 0d0) (bin '((0.5d0 0 0 0) (0 1 0 0)) "join") "join over two")
     (assert-equal '(0d0 1d0 0d0 0d0) (bin '((0.3d0 0.5d0 0 0)) "or") "or counts only a high cell")
     (assert-equal '(1d0 0d0) (bin '((0.5d0 0.4d0) (1 1)) "and") "and")
+    ;; NaN reads -1, the don't-care, and abstains (owner, 2026-12-14).
+    (let ((nan (sb-int:with-float-traps-masked (:invalid)
+                 (- sb-ext:double-float-positive-infinity sb-ext:double-float-positive-infinity))))
+      (assert-equal '(-1d0 1d0) (bin (list (list nan 2)) "join") "NaN reads -1")
+      (assert-equal '(1d0) (bin (list (list nan) (list 1)) "and") "NaN abstains from and")
+      (assert-equal '(0d0) (bin (list (list nan) (list 0)) "or") "NaN abstains from or")
+      (assert-equal '(-1d0) (bin (list (list nan) (list nan)) "nor") "all abstain: -1"))
     (assert-equal '(1d0 0d0) (reality-engine-lsp::fold-output-vectors '((2 0)) "join" :alphabet '(0 2) :binary t)
                   "a wide alphabet collapses to 1"))
   (let ((absent (machine-from-json (cell-read-machine "") "machine-r"))
