@@ -73,6 +73,11 @@ it when it is current (see Startup). The provenance gate
 *optional* artifact: a source-mode run has none, but a stale image is refused,
 because `LSP_LAUNCH_MODE=auto` would prefer it.
 
+The SBCL heap is declared once, as `SBCL_DYNAMIC_SPACE_SIZE ?=` in the
+`Makefile` (8192 MB). `make build` bakes it into the image, so a launch that
+bypasses `start.sh` still gets it; `start.sh` reads its default from the same
+line, and `--dynamic-space-size` on the command line still overrides it (#191).
+
 ## Key Commands
 
 ```bash
