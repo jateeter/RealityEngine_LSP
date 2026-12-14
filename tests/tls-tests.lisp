@@ -101,6 +101,25 @@ and 127.0.0.1), a revoked client and a client from another CA."
                         "serve: a certificate from another CA is refused")
            (assert-true (not (tls-answered (tls-s-client dir re-port "/health" (format nil "-cert ~a/revoked.chain -key ~a/revoked.key" dir dir)) 200))
                         "serve: a revoked certificate is refused")
+           ;; Signature schemes are the set list, not OpenSSL's default (#245): its
+           ;; 66-byte CertificateRequest list was a decode_error to LibreSSL.
+           (let* ((trace (tls-sh (format nil "perl -e 'alarm shift; exec @ARGV' 5 ~a s_client -trace -tls1_3 -connect 127.0.0.1:~a -servername localhost -CAfile ~a/ca.crt ~a </dev/null"
+                                         (tls-openssl) re-port dir own)))
+                  (at (search "CertificateRequest" trace))
+                  (request (and at (subseq trace at (or (search "Certificate, Length" trace :start2 at) (length trace))))))
+             (assert-true request "serve: a CertificateRequest is sent")
+             (assert-true (and request (search "signature_algorithms(13), length=22" request))
+                          "serve: the CertificateRequest advertises the 10 set schemes")
+             (assert-true (and request (not (search "mldsa" request)) (not (search "slhdsa" request)))
+                          "serve: no scheme outside the set list is advertised"))
+           (assert-true (tls-answered (tls-s-client dir re-port "/health" (format nil "~a -sigalgs ecdsa_secp384r1_sha384 -client_sigalgs ecdsa_secp384r1_sha384" own)) 200)
+                        "serve: a client offering only the suite PKI's scheme is served")
+           ;; macOS's own curl is LibreSSL: where it is, it must reach LSP as it
+           ;; reaches the other voters.
+           (when (search "LibreSSL" (tls-sh "/usr/bin/curl --version 2>/dev/null"))
+             (assert-true (search "200" (tls-sh (format nil "/usr/bin/curl -s -o /dev/null -w '%{http_code}' --max-time 5 --cacert ~a/ca.crt --cert ~a/lsp-1.chain --key ~a/lsp-1.key https://localhost:~a/health"
+                                                       dir dir dir re-port)))
+                          "serve: a LibreSSL client completes the handshake"))
            ;; A resumed session is served: Node's https agent resumes TLS 1.3
            ;; sessions, and without a session id context OpenSSL refused every one
            ;; (RealityEngine_CI#729).
