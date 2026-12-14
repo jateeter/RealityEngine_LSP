@@ -395,10 +395,36 @@ cell; DRAIN does that and nothing else."
                         (mv-select-nth buffer n median-index)))
                      'double-float)))))
 
+(defconstant +dont-care+ -1d0
+  "The don't-care symbol: a binary-read NaN (owner, 2026-12-14).")
+
+(defun binary-cell (x)
+  (cond ((and (floatp x) (sb-ext:float-nan-p x)) +dont-care+)
+        ((and (realp x) (>= x 0.5d0)) 1d0)
+        (t 0d0)))
+
 (defun binary-cells (vectors)
   "The binary read of each contribution: 0 when x < 0.5, else 1. The comparison
-is strict, so 0.5 reads 1 (RealityEngine_CI docs/FOLD_PLACEMENT.md)."
-  (mapcar (lambda (v) (mapcar (lambda (x) (if (and (realp x) (>= x 0.5d0)) 1d0 0d0)) v)) vectors))
+is strict, so 0.5 reads 1; NaN reads the don't-care -1, which abstains from the
+fold (RealityEngine_CI docs/FOLD_PLACEMENT.md)."
+  (mapcar (lambda (v) (mapcar #'binary-cell v)) vectors))
+
+(defun fold-binary-columns (vectors width name chain-top)
+  "Each cell folded over the contributions that do not abstain (read -1), and -1
+where every one abstains. A contribution reads 0 past its end. NIL when a
+column's fold refuses."
+  (loop for i below width
+        for column = (loop for v in vectors
+                           for x = (if (< i (length v)) (nth i v) 0d0)
+                           unless (eql x +dont-care+) collect (list x))
+        collect (if (null column)
+                    +dont-care+
+                    (let ((folded (cond
+                                    ((mv-fold-refuses-p name chain-top) nil)
+                                    ((mv-output-merge-p name)
+                                     (fold-output-vectors-mv column (length column) 1 name chain-top nil))
+                                    (t (fold-output-vectors-boolean column (length column) 1 name)))))
+                      (if folded (first folded) (return-from fold-binary-columns nil))))))
 
 (defun machine-binary-read-p (machine)
   (let ((mapping (machine-mapping machine)))
@@ -432,12 +458,13 @@ is a positive claim about every cell."
           (width (reduce #'max vectors :key #'length :initial-value 0))
           (name (output-merge-name transformation)))
       ;; BINARY: every contribution is read as 0 or 1 before any fold, the
-      ;; Boolean gates included (docs/FOLD_PLACEMENT.md, "How a contribution is
-      ;; read").
-      (when binary
-        (setf vectors (binary-cells vectors)
-              alphabet nil))
+      ;; Boolean gates included, and a NaN as the don't-care, which abstains
+      ;; (docs/FOLD_PLACEMENT.md, "How a contribution is read").
       (cond
+        (binary
+         (if (mv-fold-refuses-p name chain-top)
+             nil
+             (fold-binary-columns (binary-cells vectors) width name chain-top)))
         ((mv-fold-refuses-p name chain-top) nil)
         ((mv-output-merge-p name)
          (fold-output-vectors-mv vectors n width name chain-top alphabet))
