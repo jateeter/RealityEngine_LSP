@@ -4158,7 +4158,7 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
                                (lambda (state)
                                  (multiple-value-bind (status out)
                                      (set-failsafe-in-state state body)
-                                   (json-response out :status status)))))))
+                                   (json-response out status)))))))
      (make-route "POST" "/api/engine/failsafe/activate"
                  (lambda (_ body query)
                    (declare (ignore _ query))
@@ -4167,7 +4167,7 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
                                (lambda (state)
                                  (multiple-value-bind (status out)
                                      (activate-failsafe-in-state state body)
-                                   (json-response out :status status)))))))
+                                   (json-response out status)))))))
      (make-route "POST" "/api/engine/failsafe/release"
                  (lambda (_ body query)
                    (declare (ignore _ body query))
