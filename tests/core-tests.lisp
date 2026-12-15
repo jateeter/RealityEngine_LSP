@@ -1145,6 +1145,71 @@ ever have seen."
                   "outputAlphabetTop survives machine-json -> machine-from-json"))
   t)
 
+(defun failsafe-vector-gov-r25-tests ()
+  "GOV-R25 s_safe domain fail-safe vector: config, auto-trigger, OSRE override, release, reset."
+  (let ((state (make-test-state 32)))
+    ;; Default unconfigured state.
+    (let ((st (reality-engine-lsp::failsafe-json state)))
+      (assert-equal :false (reality-engine-lsp::jget st "configured") "default configured is false")
+      (assert-equal :false (reality-engine-lsp::jget st "active") "default active is false")
+      (assert-equal :false (reality-engine-lsp::jget st "engineFailSafeVectorAsserted") "default asserted is false"))
+    ;; Activate when unconfigured -> 409.
+    (multiple-value-bind (code _) (reality-engine-lsp::activate-failsafe-in-state state nil)
+      (declare (ignore _))
+      (assert-equal 409 code "activate before configure returns 409"))
+    ;; Invalid cell key -> 400.
+    (multiple-value-bind (code _)
+        (reality-engine-lsp::set-failsafe-in-state
+         state (reality-engine-lsp::obj "failSafeVector" (reality-engine-lsp::obj "bad" 1.0d0)))
+      (declare (ignore _))
+      (assert-equal 400 code "invalid cell key returns 400"))
+    ;; Add machine outputting [1, 1] at cells 10..11 when input [1] at cell 0 matches.
+    (reality-engine-lsp::put-machine
+     state
+     (fold-machine "M_TRIG_FS" '(("s1" (1 1))) :output-offset 10))
+    ;; Configure s_safe: trigger cell 10, override cell 11 = 0, assert cell 20 = 1.
+    (multiple-value-bind (code st)
+        (reality-engine-lsp::set-failsafe-in-state
+         state (reality-engine-lsp::obj
+                "triggerCells" (reality-engine-lsp::arr 10 10)
+                "failSafeVector" (reality-engine-lsp::obj "11" 0.0d0 "20" 1.0d0)))
+      (assert-equal 200 code "valid PUT succeeds")
+      (assert-equal t (reality-engine-lsp::jget st "configured") "configured is true")
+      (assert-equal '(10) (reality-engine-lsp::jarray-list (reality-engine-lsp::jget st "triggerCells"))
+                    "triggerCells deduped"))
+    ;; Step 0 triggers cell 10 -> auto-activates s_safe -> OSRE(0) has 10=1, 20=1, NOT 11.
+    (fold-step state (list 1))
+    (let* ((st (reality-engine-lsp::failsafe-json state))
+           (osre (first (reality-engine-lsp::reality-state-osre-history state)))
+           (nz (reality-engine-lsp::jarray-list (reality-engine-lsp::jget osre "nonZero")))
+           (map (make-hash-table :test #'eql)))
+      (assert-equal t (reality-engine-lsp::jget st "active") "trigger auto-activates")
+      (assert-equal "trigger-cell:10" (reality-engine-lsp::jget st "reason") "trigger reason recorded")
+      (assert-equal 0 (reality-engine-lsp::jget st "activatedAtStep") "activatedAtStep is 0")
+      (assert-equal t (reality-engine-lsp::jget st "engineFailSafeVectorAsserted") "asserted is true")
+      (dolist (c nz)
+        (setf (gethash (reality-engine-lsp::jnumber c "index" -1) map)
+              (reality-engine-lsp::jnumber c "value" 0.0d0)))
+      (assert-equal 1.0d0 (gethash 10 map) "cell 10 preserved")
+      (assert-true (null (gethash 11 map)) "cell 11 overridden to 0 and omitted from nonZero")
+      (assert-equal 1.0d0 (gethash 20 map) "cell 20 asserted"))
+    ;; Release clears active while preserving config.
+    (reality-engine-lsp::failsafe-reset-active state)
+    (let ((st (reality-engine-lsp::failsafe-json state)))
+      (assert-equal t (reality-engine-lsp::jget st "configured") "release preserves config")
+      (assert-equal :false (reality-engine-lsp::jget st "active") "release deactivates"))
+    ;; Manual activate + reset clears active while preserving config.
+    (multiple-value-bind (code st)
+        (reality-engine-lsp::activate-failsafe-in-state
+         state (reality-engine-lsp::obj "reason" "operator"))
+      (assert-equal 200 code "manual activate succeeds")
+      (assert-equal "operator" (reality-engine-lsp::jget st "reason") "custom reason recorded"))
+    (reality-engine-lsp::reset-reality-state state)
+    (let ((st (reality-engine-lsp::failsafe-json state)))
+      (assert-equal t (reality-engine-lsp::jget st "configured") "reset preserves config")
+      (assert-equal :false (reality-engine-lsp::jget st "active") "reset deactivates")))
+  t)
+
 (defun live-inputs-win-over-seed-tests ()
   "Live inputs always win over the seed on a shared lane (owner decision,
 2026-10-02, RealityEngine_CPP#146).  The seed source is named to sort AFTER the
@@ -3919,6 +3984,7 @@ comparator names, and what a load does with any other\"."
   (fold-declared-rule-tests)
   (auto-push-tests)
   (a2a-tests)
+  (failsafe-vector-gov-r25-tests)
 
   ;; The cesgen oracle set — see tests/oracle-parity-tests.lisp. Runs last:
   ;; it walks the whole corpus and is by far the slowest check here.
