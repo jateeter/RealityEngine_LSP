@@ -70,6 +70,12 @@
   ;; measured while PHASE-DETAIL-P is on. STEP-PHASE-ACTIVE-P is decided at B0 so
   ;; a toggle mid-step cannot split one step's phases.
   (phase-detail-p nil)
+  ;; Domain fail-safe vector (s_safe, GOV-R25; SURFACE_SPEC.md).
+  (failsafe-vector (make-hash-table :test #'eql))
+  (failsafe-trigger-cells nil)
+  (failsafe-active-p nil)
+  (failsafe-reason nil)
+  (failsafe-activated-at-step nil)
   ;; GET /api/machines/json/:name serves the list form instead of the full
   ;; form (RealityEngine_CI#886).
   (machine-json-summary-p nil)
@@ -1319,7 +1325,10 @@ same state — an engine with nothing loaded requires nothing."
         (reality-state-latched-event-bits state) (make-hash-table :test #'equal)
         (reality-state-step-count state) 0
         (reality-state-sim-current-step state) 0
-        (reality-state-sim-running-p state) nil)
+        (reality-state-sim-running-p state) nil
+        (reality-state-failsafe-active-p state) nil
+        (reality-state-failsafe-reason state) nil
+        (reality-state-failsafe-activated-at-step state) nil)
   ;; CES coverage deliberately survives the reset.
   ;;
   ;; It answers "has this sequence EVER emitted output" — the help text says
@@ -1340,6 +1349,156 @@ same state — an engine with nothing loaded requires nothing."
   ;; space, per-vector activation. Coverage is not that: it is a record of what
   ;; the corpus has been shown to do, and a reset does not un-show it.
   state)
+
+;; ── Domain fail-safe vector (s_safe, GOV-R25; SURFACE_SPEC.md) ───────────────
+
+(defun failsafe-configured-p (state)
+  (> (hash-table-count (reality-state-failsafe-vector state)) 0))
+
+(defun failsafe-max-cell (state)
+  (let ((m 0))
+    (maphash (lambda (cell _)
+               (declare (ignore _))
+               (when (> (1+ cell) m) (setf m (1+ cell))))
+             (reality-state-failsafe-vector state))
+    m))
+
+(defun failsafe-reset-active (state)
+  (setf (reality-state-failsafe-active-p state) nil
+        (reality-state-failsafe-reason state) nil
+        (reality-state-failsafe-activated-at-step state) nil))
+
+(defun failsafe-json (state)
+  (let ((vec-obj (make-hash-table :test #'equal))
+        (configured (failsafe-configured-p state))
+        (active (reality-state-failsafe-active-p state)))
+    (maphash (lambda (cell val)
+               (setf (gethash (format nil "~d" cell) vec-obj) val))
+             (reality-state-failsafe-vector state))
+    (obj "configured" (json-bool configured)
+         "active" (json-bool active)
+         "reason" (if (and active (reality-state-failsafe-reason state))
+                      (reality-state-failsafe-reason state)
+                      +json-null+)
+         "triggerCells" (vectorize (reality-state-failsafe-trigger-cells state))
+         "failSafeVector" vec-obj
+         "activatedAtStep" (if (and active (reality-state-failsafe-activated-at-step state))
+                               (reality-state-failsafe-activated-at-step state)
+                               +json-null+)
+         "engineFailSafeVectorAsserted" (json-bool (and active configured)))))
+
+(defun parse-nonneg-cell-key (k)
+  (when (and (stringp k)
+             (> (length k) 0)
+             (every #'digit-char-p k))
+    (handler-case
+        (let ((n (parse-integer k)))
+          (when (>= n 0) n))
+      (error () nil))))
+
+(defun set-failsafe-in-state (state body)
+  (unless (jobject-p body)
+    (return-from set-failsafe-in-state (values 400 (obj "error" "JSON object required"))))
+  (let ((raw-vec (jget body "failSafeVector" :missing)))
+    (unless (and (not (eq raw-vec :missing)) (jobject-p raw-vec))
+      (return-from set-failsafe-in-state (values 400 (obj "error" "failSafeVector object is required"))))
+    (let ((parsed-vec (make-hash-table :test #'eql))
+          (trigger-set (make-hash-table :test #'eql)))
+      (maphash
+       (lambda (k v)
+         (let ((cell (parse-nonneg-cell-key k)))
+           (unless cell
+             (return-from set-failsafe-in-state
+               (values 400 (obj "error" (format nil "invalid cell index ~a" k)))))
+           (unless (and (numberp v) (not (complexp v)))
+             (return-from set-failsafe-in-state
+               (values 400 (obj "error" (format nil "failSafeVector[~a] must be a finite number" k)))))
+           (let ((dv (coerce v 'double-float)))
+             (when (or (sb-ext:float-nan-p dv) (sb-ext:float-infinity-p dv))
+               (return-from set-failsafe-in-state
+                 (values 400 (obj "error" (format nil "failSafeVector[~a] must be a finite number" k)))))
+             (setf (gethash cell parsed-vec) dv))))
+       raw-vec)
+      (let ((raw-triggers (jget body "triggerCells" :missing)))
+        (unless (or (eq raw-triggers :missing) (null raw-triggers) (eq raw-triggers +json-null+))
+          (unless (jarray-p raw-triggers)
+            (return-from set-failsafe-in-state
+              (values 400 (obj "error" "triggerCells must be an array of non-negative integers"))))
+          (dolist (item (jarray-list raw-triggers))
+            (unless (and (integerp item) (>= item 0))
+              (return-from set-failsafe-in-state
+                (values 400 (obj "error" "triggerCells entries must be non-negative integers"))))
+            (setf (gethash item trigger-set) t))))
+      (let ((triggers nil))
+        (maphash (lambda (c _) (declare (ignore _)) (push c triggers)) trigger-set)
+        (setf triggers (sort triggers #'<))
+        (setf (reality-state-failsafe-vector state) parsed-vec
+              (reality-state-failsafe-trigger-cells state) triggers)
+        (if (not (failsafe-configured-p state))
+            (failsafe-reset-active state)
+            (let ((need (failsafe-max-cell state)))
+              (when (> need (length (reality-state-perceptual-space state)))
+                (ensure-space-length state need))))
+        (values 200 (failsafe-json state))))))
+
+(defun activate-failsafe-in-state (state body)
+  (unless (failsafe-configured-p state)
+    (return-from activate-failsafe-in-state
+      (values 409 (obj "error" "failSafeVector is not configured"))))
+  (let* ((raw-reason (and (jobject-p body) (jstring body "reason" nil)))
+         (reason (if (and raw-reason (> (length raw-reason) 0)) raw-reason "manual"))
+         (need (failsafe-max-cell state)))
+    (setf (reality-state-failsafe-active-p state) t
+          (reality-state-failsafe-reason state) reason
+          (reality-state-failsafe-activated-at-step state) (reality-state-step-count state))
+    (when (> need (length (reality-state-perceptual-space state)))
+      (ensure-space-length state need))
+    (maphash (lambda (cell val)
+               (setf (reality-state-perceptual-space state)
+                     (merge-region (reality-state-perceptual-space state)
+                                   (make-region :offset cell :length 1)
+                                   (list val))))
+             (reality-state-failsafe-vector state))
+    (values 200 (failsafe-json state))))
+
+(defun apply-failsafe-on-commit (state step-number cells)
+  (if (not (failsafe-configured-p state))
+      cells
+      (let ((osre-map (make-hash-table :test #'eql)))
+        (dolist (c cells)
+          (setf (gethash (jnumber c "index" 0) osre-map) (jnumber c "value" 0d0)))
+        (when (and (not (reality-state-failsafe-active-p state))
+                   (reality-state-failsafe-trigger-cells state))
+          (dolist (tc (reality-state-failsafe-trigger-cells state))
+            (when (> (gethash tc osre-map 0d0) 0d0)
+              (setf (reality-state-failsafe-active-p state) t
+                    (reality-state-failsafe-reason state) (format nil "trigger-cell:~d" tc)
+                    (reality-state-failsafe-activated-at-step state) step-number)
+              (return))))
+        (if (not (reality-state-failsafe-active-p state))
+            cells
+            (let ((need (failsafe-max-cell state))
+                  (keys nil)
+                  (out nil))
+              (when (> need (length (reality-state-perceptual-space state)))
+                (ensure-space-length state need))
+              (maphash (lambda (c _) (declare (ignore _)) (push c keys))
+                       (reality-state-failsafe-vector state))
+              (setf keys (sort keys #'<))
+              (dolist (cell keys)
+                (let ((val (gethash cell (reality-state-failsafe-vector state))))
+                  (setf (reality-state-perceptual-space state)
+                        (merge-region (reality-state-perceptual-space state)
+                                      (make-region :offset cell :length 1)
+                                      (list val)))
+                  (if (zerop val)
+                      (remhash cell osre-map)
+                      (setf (gethash cell osre-map) val))))
+              (maphash (lambda (cell val)
+                         (unless (zerop val)
+                           (push (obj "index" cell "value" val) out)))
+                       osre-map)
+              out)))))
 
 ;; ── CES coverage helpers ────────────────────────────────────────────────────
 ;; Mirror AI's CesCoverageRegistry / CPP's CesCoverageRegistry: every step
@@ -2600,6 +2759,7 @@ always treated presence as activation; this runtime is the one that differed."
                                 (list (cdr pair))))
             (unless (zerop (cdr pair))
               (push (obj "index" (car pair) "value" (cdr pair)) cells)))
+          (setf cells (apply-failsafe-on-commit state (reality-state-step-count state) cells))
           (setf osre (obj "stepNumber" (reality-state-step-count state)
                           "length" (length (reality-state-perceptual-space state))
                           "nonZero" (vectorize (sort (nreverse cells) #'<
@@ -3985,6 +4145,35 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
                                      (setf (reality-state-semantic-audit state) nil))
                                    (obj "success" t
                                         "auditCleared" (if clear-audit t :false)))))))
+     ;; Domain fail-safe vector (s_safe, GOV-R25; SURFACE_SPEC.md).
+     (make-route "GET" "/api/engine/failsafe"
+                 (lambda (_ body query)
+                   (declare (ignore _ body query))
+                   (state-json (lambda (state) (failsafe-json state)))))
+     (make-route "PUT" "/api/engine/failsafe"
+                 (lambda (_ body query)
+                   (declare (ignore _ query))
+                   (respond
+                    (actor-ask actor
+                               (lambda (state)
+                                 (multiple-value-bind (status out)
+                                     (set-failsafe-in-state state body)
+                                   (json-response out :status status)))))))
+     (make-route "POST" "/api/engine/failsafe/activate"
+                 (lambda (_ body query)
+                   (declare (ignore _ query))
+                   (respond
+                    (actor-ask actor
+                               (lambda (state)
+                                 (multiple-value-bind (status out)
+                                     (activate-failsafe-in-state state body)
+                                   (json-response out :status status)))))))
+     (make-route "POST" "/api/engine/failsafe/release"
+                 (lambda (_ body query)
+                   (declare (ignore _ body query))
+                   (state-json (lambda (state)
+                                 (failsafe-reset-active state)
+                                 (failsafe-json state)))))
      ;; ── Clone and recycle (SURFACE_SPEC.md, "Cloneable machines") ─────────
      ;;
      ;; One clone per dispatch envelope, at the template's initial state, in the
