@@ -312,6 +312,10 @@ loops: dequeue frames (15 s timeout) → write frame / send ping on timeout."
     (setf (hunchentoot:header-out "Sec-WebSocket-Accept") (ws-accept-key key))
     (let* ((stream (hunchentoot:send-headers))
            (client (make-ws-client :stream stream)))
+      ;; Flush the 101 Switching Protocols response immediately so TLS streams
+      ;; do not buffer the upgrade headers until the first 15 s ping
+      ;; (RealityEngine_LSP#244).
+      (force-output stream)
       (ws-register-client client)
       (handler-case
           (loop

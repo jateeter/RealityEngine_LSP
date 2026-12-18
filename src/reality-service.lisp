@@ -3881,6 +3881,39 @@ hashes it (refresh-corpus-fingerprint), with its line hash."
        (let ((next (clone-space-recycle space clone-id)))
          (list :respond 200 (obj "cloneId" clone-id "block" (clone-block-json clone) "generation" next)))))))
 
+(defun demo-machine-response (state machine-name file-name display-name)
+  "Locate a demo machine by name and return its full payload, or (:error . msg)
+when absent (matches C++ demo_machine_response, RealityEngine_LSP#243)."
+  (let ((machine (find machine-name (object-values-sorted (reality-state-machines state))
+                       :key #'machine-name :test #'string=)))
+    (unless machine
+      (return-from demo-machine-response
+        (cons :error (format nil "~a machine not found. Please ensure ~a is loaded."
+                             display-name file-name))))
+    (let* ((sequences (machine-sequence-list machine))
+           (sequence-names (mapcar #'sequence-name sequences))
+           (raw-meta (machine-metadata machine))
+           (input-sequences (and (hash-table-p* raw-meta) (jget raw-meta "inputSequences")))
+           (first-seq (and (jarray-p input-sequences)
+                           (plusp (length input-sequences))
+                           (elt input-sequences 0)))
+           (events (and (hash-table-p* first-seq) (jget first-seq "events")))
+           (input-vector-count (if (jarray-p events) (length events) 0))
+           (metadata (make-hash-table :test #'equal)))
+      (when (hash-table-p* raw-meta)
+        (maphash (lambda (k v) (setf (gethash k metadata) v)) raw-meta))
+      (setf (gethash "name" metadata) (machine-name machine)
+            (gethash "description" metadata) (or (machine-description machine) "")
+            (gethash "machineId" metadata) (machine-id machine)
+            (gethash "totalSequences" metadata) (length sequences)
+            (gethash "sequenceNames" metadata) (vectorize sequence-names)
+            (gethash "totalInputVectors" metadata) input-vector-count)
+      (obj "success" t
+           "machine" (machine-json machine :full t)
+           "metadata" metadata
+           "sequencesLoaded" (length sequences)
+           "inputVectorsLoaded" input-vector-count))))
+
 (defun reality-routes (actor)
   (labels ((state-json (fn)
              (json-response (actor-ask actor fn))))

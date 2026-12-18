@@ -3986,6 +3986,53 @@ comparator names, and what a load does with any other\"."
   (a2a-tests)
   (failsafe-vector-gov-r25-tests)
 
+  ;; #243: demo-machine-response returns (:error . msg) when absent and full payload when loaded.
+  (let* ((state (reality-engine-lsp::make-reality-state :machines (make-hash-table :test #'equal)))
+         (missing (reality-engine-lsp::demo-machine-response
+                   state "Multi-Step State Machine" "MultiStep.json" "Multi-Step State Machine")))
+    (assert-true (and (consp missing) (eq (car missing) :error))
+                 "demo-machine-response returns (:error . msg) when absent")
+    (assert-true (search "MultiStep.json" (cdr missing))
+                 "demo-machine-response error mentions expected filename")
+    (let* ((m-json (reality-engine-lsp::parse-json
+                    "{\"id\":\"demo-ms\",\"name\":\"Multi-Step State Machine\",\"description\":\"Demo\",\"perceptualMapping\":{\"input\":{\"offset\":0,\"length\":2},\"output\":{\"offset\":2,\"length\":2}},\"metadata\":{\"inputSequences\":[{\"events\":[[1,0],[0,1]]}]},\"sequences\":[{\"id\":\"s1\",\"name\":\"seq-one\",\"events\":[{\"id\":\"e1\",\"isInitial\":true,\"inputEvent\":[1,0],\"outputEvent\":[0,1]}]}]}"))
+           (machine (reality-engine-lsp::machine-from-json m-json)))
+      (setf (gethash (reality-engine-lsp::machine-id machine)
+                     (reality-engine-lsp::reality-state-machines state))
+            machine)
+      (let ((found (reality-engine-lsp::demo-machine-response
+                    state "Multi-Step State Machine" "MultiStep.json" "Multi-Step State Machine")))
+        (assert-true (reality-engine-lsp::jbool found "success")
+                     "demo-machine-response sets success=true when present")
+        (assert-equal 1 (reality-engine-lsp::jget found "sequencesLoaded")
+                      "demo-machine-response reports sequencesLoaded")
+        (assert-equal 2 (reality-engine-lsp::jget found "inputVectorsLoaded")
+                      "demo-machine-response reports inputVectorsLoaded")
+        (assert-equal "demo-ms" (reality-engine-lsp::jget (reality-engine-lsp::jget found "metadata") "machineId")
+                      "demo-machine-response populates metadata.machineId"))))
+
+  ;; #190: two plaintext HTTP servers in one image keep independent dispatch tables.
+  (let* ((port-a (tls-free-port))
+         (port-b (tls-free-port))
+         (acc-a nil)
+         (acc-b nil))
+    (unwind-protect
+         (progn
+           (setf acc-a (reality-engine-lsp::start-http-server
+                        port-a (list (reality-engine-lsp::make-route
+                                      "GET" "/" (lambda (&rest _) (declare (ignore _))
+                                                  (reality-engine-lsp::json-response (reality-engine-lsp::obj "role" "re"))))))
+                 acc-b (reality-engine-lsp::start-http-server
+                        port-b (list (reality-engine-lsp::make-route
+                                      "GET" "/" (lambda (&rest _) (declare (ignore _))
+                                                  (reality-engine-lsp::json-response (reality-engine-lsp::obj "role" "pe")))))))
+           (assert-equal "re" (reality-engine-lsp::jget (reality-engine-lsp::http-get-json (format nil "http://127.0.0.1:~a/" port-a)) "role")
+                         "first HTTP server retains its own GET / route after second starts")
+           (assert-equal "pe" (reality-engine-lsp::jget (reality-engine-lsp::http-get-json (format nil "http://127.0.0.1:~a/" port-b)) "role")
+                         "second HTTP server serves its own GET / route"))
+      (when acc-a (ignore-errors (hunchentoot:stop acc-a :soft nil)))
+      (when acc-b (ignore-errors (hunchentoot:stop acc-b :soft nil)))))
+
   ;; The cesgen oracle set — see tests/oracle-parity-tests.lisp. Runs last:
   ;; it walks the whole corpus and is by far the slowest check here.
   (oracle-parity-tests)

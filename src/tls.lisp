@@ -158,7 +158,7 @@ RealityEngine_CPP#195)."
   "Within one connection: did it arrive over TLS? A route open to devices uses it
 with *tls-peer-verified* to require a certificate per source.")
 
-(defclass tls-acceptor (hunchentoot:easy-acceptor)
+(defclass tls-acceptor (re-acceptor)
   ((tls-context :initarg :tls-context :reader acceptor-tls-context))
   (:documentation "Hunchentoot over TLS 1.3 with this engine's own context (the
 profile, mTLS, the CRL). There is no plaintext listener beside it."))
@@ -186,9 +186,8 @@ profile, mTLS, the CRL). There is no plaintext listener beside it."))
     (setf *tls-peer-verified* (ssl-peer-verified-p ssl))
     (call-next-method acceptor ssl)))
 
-(defvar *tls-certificate-optional-routes* nil
-  "Path patterns a client may reach without a client certificate (the PE's
-device routes). Empty: the handshake requires one.")
+;; *tls-certificate-optional-routes* is defined in src/http.lisp and bound per
+;; request by re-acceptor's acceptor-dispatch-request method.
 
 (defun tls-requires-client-certificate-p (path)
   (notany (lambda (pattern) (match-pattern pattern path)) *tls-certificate-optional-routes*))
