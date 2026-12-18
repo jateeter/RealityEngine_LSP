@@ -152,6 +152,24 @@ localai/rag_corrective_cycle) stays inside its segment (#972)."
         (cons route grouped-routes)
         route)))
 
+(defvar *tls-certificate-optional-routes* nil
+  "Path patterns a client may reach without a client certificate (the PE's
+device routes). Empty: the handshake requires one. Bound per request from the
+acceptor's slot so multiple servers in one Lisp image keep independent routes.")
+
+(defclass re-acceptor (hunchentoot:easy-acceptor)
+  ((dispatch-table :initarg :dispatch-table :initform nil :reader acceptor-dispatch-table)
+   (certificate-optional-routes :initarg :certificate-optional-routes :initform nil
+                                :reader acceptor-certificate-optional-routes))
+  (:documentation "Easy acceptor with per-instance dispatch table and TLS
+certificate-optional routes, so multiple HTTP/TLS servers in one image (e.g. RE
+and PE in tests) do not overwrite each other's routes (RealityEngine_LSP#190)."))
+
+(defmethod hunchentoot:acceptor-dispatch-request ((acceptor re-acceptor) request)
+  (let ((hunchentoot:*dispatch-table* (acceptor-dispatch-table acceptor))
+        (*tls-certificate-optional-routes* (acceptor-certificate-optional-routes acceptor)))
+    (call-next-method)))
+
 (defun start-http-server (port routes &key (name "reality-engine-lsp") extra-dispatchers
                                           certificate-optional-routes)
   "Serve ROUTES on PORT. With RE_TLS_CERT set (src/tls.lisp) that is TLS 1.3
@@ -160,20 +178,25 @@ patterns a device may reach without a client certificate."
   (declare (ignore name))
   (setf routes (flatten-routes routes))
   (let* ((tls (tls-serving-p))
-         (optional (and tls certificate-optional-routes)))
-    (setf *tls-certificate-optional-routes* optional)
-    (setf hunchentoot:*dispatch-table*
-          (append (when optional (list #'tls-certificate-dispatcher))
-                  extra-dispatchers
-                  (list (hunchentoot:create-prefix-dispatcher
-                         "/"
-                         (lambda () (dispatch-route routes))))))
+         (optional (and tls certificate-optional-routes))
+         (dispatch-table
+           (append (when optional (list #'tls-certificate-dispatcher))
+                   extra-dispatchers
+                   (list (hunchentoot:create-prefix-dispatcher
+                          "/"
+                          (lambda () (dispatch-route routes)))))))
     ;; A context that cannot be built signals here: the engine stops rather
     ;; than start plaintext.
     (let ((acceptor (if tls
-                        (make-instance 'tls-acceptor :port port
-                                                     :tls-context (make-server-tls-context (null optional)))
-                        (make-instance 'hunchentoot:easy-acceptor :port port))))
+                        (make-instance 'tls-acceptor
+                                       :port port
+                                       :dispatch-table dispatch-table
+                                       :certificate-optional-routes optional
+                                       :tls-context (make-server-tls-context (null optional)))
+                        (make-instance 're-acceptor
+                                       :port port
+                                       :dispatch-table dispatch-table
+                                       :certificate-optional-routes optional))))
       (hunchentoot:start acceptor)
       (when tls
         (format t "~&listening on ~a (TLS 1.3, client certificate ~a, groups ~a~a)~%"

@@ -151,10 +151,11 @@ and 127.0.0.1), a revoked client and a client from another CA."
            (let ((brief (tls-s-client dir re-port "/health" (format nil "~a -brief" own))))
              (assert-true (or (search "TLS_AES_256_GCM_SHA384" brief) (search "TLS_CHACHA20_POLY1305_SHA256" brief))
                           "serve: the negotiated suite is in the profile"))
-           ;; A PE-like server: one device route open without a certificate.
+           ;; A PE-like server: one device route open without a certificate, plus /ws.
            (push (reality-engine-lsp::start-http-server
                   pe-port (list (reality-engine-lsp::make-route "GET" "/device" (lambda (&rest _) (declare (ignore _)) (reality-engine-lsp::json-response (reality-engine-lsp::obj "device" t))))
                                 (reality-engine-lsp::make-route "GET" "/service" (lambda (&rest _) (declare (ignore _)) (reality-engine-lsp::json-response (reality-engine-lsp::obj "service" t)))))
+                  :extra-dispatchers (list (hunchentoot:create-prefix-dispatcher "/ws" #'reality-engine-lsp::ws-handler))
                   :certificate-optional-routes '("/device"))
                  acceptors)
            (assert-true (tls-answered (tls-s-client dir pe-port "/device" "") 200) "device route: served without a client certificate")
@@ -163,6 +164,15 @@ and 127.0.0.1), a revoked client and a client from another CA."
            (assert-true (tls-answered (tls-s-client dir pe-port "/service" own) 200) "device route: other routes serve a lane client")
            (assert-true (not (tls-answered (tls-s-client dir pe-port "/device" (format nil "-cert ~a/rogue.chain -key ~a/rogue.key" dir dir)) 200))
                         "device route: a presented untrusted certificate is still refused")
+           ;; Per-acceptor dispatch table (#190): starting pe-port must not clobber re-port's routes.
+           (assert-true (tls-answered (tls-s-client dir re-port "/health" own) 200)
+                        "per-acceptor dispatch: re-port /health remains served after pe-port starts")
+           ;; WebSocket 101 flush over TLS (#244): headers must arrive immediately (well under the 15s ping interval).
+           (let ((ws-out (tls-sh (format nil "( printf 'GET /ws HTTP/1.1\\r\\nHost: localhost\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n'; sleep 2 ) | perl -e 'alarm shift; exec @ARGV' 4 ~a s_client -quiet -no_ign_eof -connect 127.0.0.1:~a -servername localhost -CAfile ~a/ca.crt ~a"
+                                         (tls-openssl) pe-port dir own))))
+             (assert-true (and (tls-answered ws-out 101)
+                               (search "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" ws-out))
+                          "ws over TLS: 101 Switching Protocols flushes immediately without waiting for ping"))
            (format t "~&lane TLS tests passed~%"))
       (dolist (a acceptors) (ignore-errors (hunchentoot:stop a :soft nil)))
       (setf reality-engine-lsp::*tls-certificate-optional-routes* nil)
