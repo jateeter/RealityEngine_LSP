@@ -3931,7 +3931,9 @@ when absent (matches C++ demo_machine_response, RealityEngine_LSP#243)."
                                        ;; store's cache, never through the actor.
                                        (let* ((tr (ignore-errors (reality-state-klines (actor-state actor))))
                                               (w (and tr (kstore-cached-warnings (klt-store tr))))
-                                              (body (obj "status" "healthy")))
+                                              (body (obj "status" "healthy"
+                                                         "timestamp" (now-ms)
+                                                         "version" "0.1.0")))
                                          (when w (setf (gethash "warnings" body) (vectorize w)))
                                          (json-response body))))
      (make-route "GET" "/api/config" (lambda (_ body query)

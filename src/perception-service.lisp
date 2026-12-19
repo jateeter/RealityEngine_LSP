@@ -2815,7 +2815,9 @@ running loop, starts one timer, and returns the interval it runs at."
                                      ;; there are any, from its cache, never through the actor.
                                      (let* ((rec (ignore-errors (perception-state-isre (actor-state actor))))
                                             (w (and rec (kstore-cached-warnings (isr-store rec))))
-                                            (body (obj "status" "healthy")))
+                                            (body (obj "status" "healthy"
+                                                       "timestamp" (now-ms)
+                                                       "version" "0.1.0")))
                                        (when w (setf (gethash "warnings" body) (vectorize w)))
                                        (json-response body))))
    (make-route "GET" "/api/state" (lambda (_ body query)
