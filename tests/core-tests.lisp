@@ -4011,27 +4011,45 @@ comparator names, and what a load does with any other\"."
         (assert-equal "demo-ms" (reality-engine-lsp::jget (reality-engine-lsp::jget found "metadata") "machineId")
                       "demo-machine-response populates metadata.machineId"))))
 
-  ;; #190: two plaintext HTTP servers in one image keep independent dispatch tables.
-  (let* ((port-a (tls-free-port))
-         (port-b (tls-free-port))
-         (acc-a nil)
-         (acc-b nil))
-    (unwind-protect
-         (progn
-           (setf acc-a (reality-engine-lsp::start-http-server
-                        port-a (list (reality-engine-lsp::make-route
-                                      "GET" "/" (lambda (&rest _) (declare (ignore _))
-                                                  (reality-engine-lsp::json-response (reality-engine-lsp::obj "role" "re"))))))
-                 acc-b (reality-engine-lsp::start-http-server
-                        port-b (list (reality-engine-lsp::make-route
-                                      "GET" "/" (lambda (&rest _) (declare (ignore _))
-                                                  (reality-engine-lsp::json-response (reality-engine-lsp::obj "role" "pe")))))))
-           (assert-equal "re" (reality-engine-lsp::jget (reality-engine-lsp::http-get-json (format nil "http://127.0.0.1:~a/" port-a)) "role")
-                         "first HTTP server retains its own GET / route after second starts")
-           (assert-equal "pe" (reality-engine-lsp::jget (reality-engine-lsp::http-get-json (format nil "http://127.0.0.1:~a/" port-b)) "role")
-                         "second HTTP server serves its own GET / route"))
-      (when acc-a (ignore-errors (hunchentoot:stop acc-a :soft nil)))
-      (when acc-b (ignore-errors (hunchentoot:stop acc-b :soft nil)))))
+  ;; #190 & CI#610: two acceptors in one image keep independent dispatch tables,
+  ;; and RE + PE /api/health return {status, timestamp, version}.
+  (labels ((loopback-get (port path)
+             (usocket:with-client-socket (sock stream "127.0.0.1" port)
+               (format stream "GET ~a HTTP/1.1~c~cHost: localhost~c~cConnection: close~c~c~c~c"
+                       path #\Return #\Newline #\Return #\Newline #\Return #\Newline #\Return #\Newline)
+               (finish-output stream)
+               (let* ((raw (with-output-to-string (out)
+                             (loop for ch = (read-char stream nil nil) while ch do (write-char ch out))))
+                      (sep (search (coerce '(#\Return #\Newline #\Return #\Newline) 'string) raw)))
+                 (reality-engine-lsp::parse-json (if sep (subseq raw (+ sep 4)) raw))))))
+    (let* ((port-a (tls-free-port))
+           (port-b (tls-free-port))
+           (re-actor (reality-engine-lsp::make-actor "test-re" #'funcall
+                                                     :state (reality-engine-lsp::make-reality-state :machines (make-hash-table :test #'equal))))
+           (pe-actor (reality-engine-lsp::make-actor "test-pe" #'funcall
+                                                     :state (reality-engine-lsp::make-perception-state-from-config :dimension 8)))
+           (acc-a nil)
+           (acc-b nil))
+      (unwind-protect
+           (progn
+             (setf acc-a (reality-engine-lsp::start-http-server port-a (reality-engine-lsp::reality-routes re-actor))
+                   acc-b (reality-engine-lsp::start-http-server port-b (reality-engine-lsp::perception-routes pe-actor)))
+             (assert-equal "Reality Engine" (reality-engine-lsp::jget (loopback-get port-a "/") "name")
+                           "first HTTP server retains its own GET / route after second starts")
+             (assert-equal "Perception Engine (LSP)" (reality-engine-lsp::jget (loopback-get port-b "/") "service")
+                           "second HTTP server serves its own GET / route")
+             (dolist (pair (list (cons "RE" (loopback-get port-a "/api/health"))
+                                 (cons "PE" (loopback-get port-b "/api/health"))))
+               (let ((label (car pair)) (h (cdr pair)))
+                 (assert-equal "healthy" (reality-engine-lsp::jget h "status") (format nil "~a /api/health status" label))
+                 (assert-true (and (numberp (reality-engine-lsp::jget h "timestamp"))
+                                   (plusp (reality-engine-lsp::jget h "timestamp")))
+                              (format nil "~a /api/health timestamp" label))
+                 (assert-equal "0.1.0" (reality-engine-lsp::jget h "version") (format nil "~a /api/health version" label)))))
+        (when acc-a (ignore-errors (hunchentoot:stop acc-a :soft nil)))
+        (when acc-b (ignore-errors (hunchentoot:stop acc-b :soft nil)))
+        (ignore-errors (reality-engine-lsp::stop-actor re-actor))
+        (ignore-errors (reality-engine-lsp::stop-actor pe-actor)))))
 
   ;; The cesgen oracle set — see tests/oracle-parity-tests.lisp. Runs last:
   ;; it walks the whole corpus and is by far the slowest check here.
