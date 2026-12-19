@@ -3914,8 +3914,8 @@ comparator names, and what a load does with any other\"."
   ;; default (RealityEngine_CI SURFACE_SPEC.md, localAI invoke contract).
   (let ((state (reality-engine-lsp::make-perception-state-from-config
                 :dimension 8
-                :reality-url "http://localhost:3299"
-                :localai-url "http://localhost:8000"
+                :reality-url "https://localhost:3299"
+                :localai-url "https://localhost:8000"
                 :localai-machine-dir "../localAIStack/data/machines")))
     (assert-true (null (reality-engine-lsp::localai-operation-for-id state "GET" "/health"))
                  "no configured allow-list allows nothing")
