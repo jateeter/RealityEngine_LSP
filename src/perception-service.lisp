@@ -3148,17 +3148,29 @@ running loop, starts one timer, and returns the interval it runs at."
                          (json-response (actor-ask actor (lambda (state)
                                                            (isre-list (perception-state-isre state) from to limit)))))))))
    (make-route "POST" "/api/reset" (lambda (_ body query)
-                                    (declare (ignore _ body query))
-                                    (json-response
-                                     (actor-ask actor
-                                                (lambda (state)
-                                                  ;; Reset run state in place. Rebuilding the engine
-                                                  ;; struct here discarded every registered source,
-                                                  ;; which is a different operation — see
-                                                  ;; reset-perception-engine.
-                                                  (reset-perception-engine
-                                                   (perception-state-engine state))
-                                                  (obj "success" t))))))
+                                    (declare (ignore _))
+                                    ;; clearAudit -- opt-in, default NIL (SURFACE_SPEC.md;
+                                    ;; RealityEngine_CI#1025). Absent or false, the dispatch
+                                    ;; and localAI invocation ledgers survive the reset; true
+                                    ;; clears both.
+                                    (let* ((q (and query (jget query "clearAudit")))
+                                           (b (and body (jget body "clearAudit")))
+                                           (clear-audit (or (eq q t) (equal q "true") (equal q "1")
+                                                            (eq b t) (equal b "true") (equal b "1"))))
+                                      (json-response
+                                       (actor-ask actor
+                                                  (lambda (state)
+                                                    ;; Reset run state in place. Rebuilding the engine
+                                                    ;; struct here discarded every registered source,
+                                                    ;; which is a different operation — see
+                                                    ;; reset-perception-engine.
+                                                    (reset-perception-engine
+                                                     (perception-state-engine state))
+                                                    (when clear-audit
+                                                      (setf (perception-state-dispatch-ledger state) nil
+                                                            (perception-state-localai-ledger state) nil))
+                                                    (obj "success" t
+                                                         "auditCleared" (if clear-audit t :false))))))))
    (make-route "GET" "/api/sources" (lambda (_ body query)
                                      (declare (ignore _ body query))
                                      (json-response

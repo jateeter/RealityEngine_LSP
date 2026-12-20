@@ -4015,20 +4015,25 @@ comparator names, and what a load does with any other\"."
 
   ;; #190 & CI#610: two acceptors in one image keep independent dispatch tables,
   ;; and RE + PE /api/health return {status, timestamp, version}.
-  (labels ((loopback-get (port path)
+  (labels ((loopback-req (port method path &optional body)
              (usocket:with-client-socket (sock stream "127.0.0.1" port)
-               (format stream "GET ~a HTTP/1.1~c~cHost: localhost~c~cConnection: close~c~c~c~c"
-                       path #\Return #\Newline #\Return #\Newline #\Return #\Newline #\Return #\Newline)
+               (let ((payload (or body "")))
+                 (format stream "~a ~a HTTP/1.1~c~cHost: localhost~c~cContent-Type: application/json~c~cContent-Length: ~d~c~cConnection: close~c~c~c~c~a"
+                         method path #\Return #\Newline #\Return #\Newline
+                         #\Return #\Newline (length payload) #\Return #\Newline
+                         #\Return #\Newline #\Return #\Newline payload))
                (finish-output stream)
                (let* ((raw (with-output-to-string (out)
                              (loop for ch = (read-char stream nil nil) while ch do (write-char ch out))))
                       (sep (search (coerce '(#\Return #\Newline #\Return #\Newline) 'string) raw)))
-                 (reality-engine-lsp::parse-json (if sep (subseq raw (+ sep 4)) raw))))))
+                 (reality-engine-lsp::parse-json (if sep (subseq raw (+ sep 4)) raw)))))
+           (loopback-get (port path)
+             (loopback-req port "GET" path)))
     (let* ((port-a (tls-free-port))
            (port-b (tls-free-port))
            (re-actor (reality-engine-lsp::make-actor "test-re" #'funcall
                                                      :state (reality-engine-lsp::make-reality-state :machines (make-hash-table :test #'equal))))
-           (pe-actor (reality-engine-lsp::make-actor "test-pe" #'funcall
+           (pe-actor (reality-engine-lsp::make-actor "test-pe" (lambda (st fn) (funcall fn st))
                                                      :state (reality-engine-lsp::make-perception-state-from-config :dimension 8)))
            (acc-a nil)
            (acc-b nil))
@@ -4047,7 +4052,40 @@ comparator names, and what a load does with any other\"."
                  (assert-true (and (numberp (reality-engine-lsp::jget h "timestamp"))
                                    (plusp (reality-engine-lsp::jget h "timestamp")))
                               (format nil "~a /api/health timestamp" label))
-                 (assert-equal "0.1.0" (reality-engine-lsp::jget h "version") (format nil "~a /api/health version" label)))))
+                 (assert-equal "0.1.0" (reality-engine-lsp::jget h "version") (format nil "~a /api/health version" label))))
+             ;; POST /api/reset with clearAudit (SURFACE_SPEC.md; RealityEngine_CI#1025)
+             (reality-engine-lsp::actor-ask
+              pe-actor
+              (lambda (st)
+                (push (reality-engine-lsp::obj "id" "disp-test-1")
+                      (reality-engine-lsp::perception-state-dispatch-ledger st))
+                (push (reality-engine-lsp::obj "correlationId" "inv-test-1")
+                      (reality-engine-lsp::perception-state-localai-ledger st))
+                t))
+             (let ((plain (loopback-req port-b "POST" "/api/reset" "{}")))
+               (assert-equal t (reality-engine-lsp::jget plain "success") "plain PE reset succeeds")
+               (assert-equal :false (reality-engine-lsp::jget plain "auditCleared") "plain PE reset reports auditCleared=false")
+               (assert-equal 1 (length (reality-engine-lsp::jget (loopback-get port-b "/api/dispatch/ledger") "records"))
+                             "plain PE reset keeps dispatch ledger")
+               (assert-equal 1 (length (reality-engine-lsp::jget (loopback-get port-b "/api/integrations/localai/ledger") "records"))
+                             "plain PE reset keeps localAI ledger"))
+             (let ((cleared (loopback-req port-b "POST" "/api/reset?clearAudit=true" "")))
+               (assert-equal t (reality-engine-lsp::jget cleared "success") "clearAudit query PE reset succeeds")
+               (assert-equal t (reality-engine-lsp::jget cleared "auditCleared") "clearAudit query PE reset reports auditCleared=true")
+               (assert-equal 0 (length (reality-engine-lsp::jget (loopback-get port-b "/api/dispatch/ledger") "records"))
+                             "clearAudit query PE reset empties dispatch ledger")
+               (assert-equal 0 (length (reality-engine-lsp::jget (loopback-get port-b "/api/integrations/localai/ledger") "records"))
+                             "clearAudit query PE reset empties localAI ledger"))
+             (reality-engine-lsp::actor-ask
+              pe-actor
+              (lambda (st)
+                (push (reality-engine-lsp::obj "id" "disp-test-2")
+                      (reality-engine-lsp::perception-state-dispatch-ledger st))
+                t))
+             (let ((cleared-body (loopback-req port-b "POST" "/api/reset" "{\"clearAudit\":true}")))
+               (assert-equal t (reality-engine-lsp::jget cleared-body "auditCleared") "clearAudit body PE reset reports auditCleared=true")
+               (assert-equal 0 (length (reality-engine-lsp::jget (loopback-get port-b "/api/dispatch/ledger") "records"))
+                             "clearAudit body PE reset empties dispatch ledger")))
         (when acc-a (ignore-errors (hunchentoot:stop acc-a :soft nil)))
         (when acc-b (ignore-errors (hunchentoot:stop acc-b :soft nil)))
         (ignore-errors (reality-engine-lsp::stop-actor re-actor))
