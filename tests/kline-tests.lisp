@@ -256,7 +256,20 @@
       (assert-equal "subsumed" (kl-get z "outcome") "and is subsumed")
       (assert-equal (kl-get x "id") (kl-get z "continues") "it carries RS1's member on")
       (assert-equal (kl-get z "id") (kl-get z "chain") "and roots a new chain")
-      (assert-equal (format nil "[\"~a\"]" (kl-get y "id")) (kl-jcs (kl-get z "fedBy")) "fed by RS2's member")))
+      (assert-equal (format nil "[\"~a\"]" (kl-get y "id")) (kl-jcs (kl-get z "fedBy")) "fed by RS2's member"))
+    ;; Two RS2 K-lines assert at step 4: the one from step 2, still sustaining, and
+    ;; the one from step 3, completing. The feed is the newer, as on the other
+    ;; voters, so RS1's member from step 1 closes fed-back at step 5, and the c at
+    ;; step 6 completes a feedback K-line that carries it on (RealityEngine_CI#1028).
+    (let* ((recs (kline-records st))
+           (x1 (kline-find recs "RS1" "fed-back" 1))
+           (z1 (kline-find-reason recs "RS1" "feedback" 6)))
+      (assert-true x1 "RS1's member from step 1 closes fed-back")
+      (when x1 (assert-equal 5 (kl-get x1 "close" "step") "at step 5"))
+      (assert-true z1 "a feedback K-line opens on RS1 at step 6")
+      (when (and x1 z1)
+        (assert-equal "completed" (kl-get z1 "outcome") "and completes")
+        (assert-equal (kl-get x1 "id") (kl-get z1 "continues") "carrying RS1's member from step 1 on"))))
   ;; self-feed is one member, one run
   (let ((st (kline-state (list (kl-machine "Self" 0 2 1 1 "self"
                                            (list (kl-ev "s1" '(1 0) t '("s2")) (kl-ev "s2" '(1 1) nil '("s2" "s3") '(1))
