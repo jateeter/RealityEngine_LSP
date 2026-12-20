@@ -146,8 +146,10 @@
 ;; against a corpus nobody maintains — silently, since a fallback that hits
 ;; looks exactly like one that does not.
 (defparameter +corpus-machines-dir+
-  (or (probe-file "../RealityEngine_Machines/machines/")
-      (probe-file "../../RealityEngine_Machines/machines/")))
+  (let ((env-dir (uiop:getenv "RE_MACHINES_DIR")))
+    (or (and env-dir (plusp (length env-dir)) (probe-file (uiop:ensure-directory-pathname env-dir)))
+        (probe-file "../RealityEngine_Machines/machines/")
+        (probe-file "../../RealityEngine_Machines/machines/"))))
 
 (defun reset-machine (machine)
   (dolist (sequence (reality-engine-lsp::machine-sequence-list machine))
