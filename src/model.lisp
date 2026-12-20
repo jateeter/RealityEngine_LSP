@@ -815,10 +815,13 @@ was evaluated with the weaker predicate no matter what the loader recorded
                                :metadata (or (output-vector-metadata out) (obj))
                                :timestamp (now-ms)
                                :provenance chain))
-                            (reality-event-output-vectors vector)))
-           (final-p outputs)
-           (transitional-p (and (not (reality-event-initial-p vector)) (not final-p))))
-      (when (and transitional-p (reality-event-next-ids vector))
+                            (reality-event-output-vectors vector))))
+      ;; A matched event keeps nothing, final or not: the next Active set is
+      ;; the initial events plus every follower of every matched event, its own
+      ;; self-loop included (RealityEngine_CI#1028, MACHINE_CONCEPT section 1).
+      ;; transition-sequence re-activates followers after every active event
+      ;; was tried.
+      (unless (reality-event-initial-p vector)
         (setf (reality-event-active-p vector) nil
               (reality-event-predecessor-chain vector) nil))
       (values t (reality-event-next-ids vector) outputs score metadata chain))))
