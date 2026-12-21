@@ -4295,7 +4295,12 @@ when absent (matches C++ demo_machine_response, RealityEngine_LSP#243)."
                                                                                snapshot))
                                                                      (outputs (loop for r in results
                                                                                     for out = (transition-result-machine-output r)
-                                                                                    when out collect (output-vector-json out))))
+                                                                                    for merged = (transition-result-merged-output r)
+                                                                                    when out collect
+                                                                                      (let ((entry (output-vector-json out)))
+                                                                                        (setf (jget entry "mergedOutput")
+                                                                                              (if merged (vectorize merged) +json-null+))
+                                                                                        entry))))
                                                                 (let ((result (obj "inputEvent" (vectorize input)
                                                                                    "timestamp" (now-ms)
                                                                                    "outputs" (vectorize outputs))))

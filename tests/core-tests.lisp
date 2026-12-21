@@ -1969,7 +1969,17 @@ asserting member walking sequences by id, not by name."
                   (sort (loop for k being the hash-keys of (reality-engine-lsp::output-vector-metadata pick)
                               collect k)
                         #'string<)
-                  "the pick's metadata is exactly arbiter, combinedFrom and sources")))
+                  "the pick's metadata is exactly arbiter, combinedFrom and sources")
+    ;; Owner ruling 2026-12-20 (RealityEngine_Machines#164 Reading 2):
+    ;; machineOutput carries every asserting member in assertedOutputs in
+    ;; canonical fold order, without modifying metadata.
+    (let* ((json (reality-engine-lsp::output-vector-json pick))
+           (ao (reality-engine-lsp::jget json "assertedOutputs")))
+      (assert-equal 2 (length ao) "assertedOutputs carries both asserting members")
+      (assert-equal '(1 0) (coerce (reality-engine-lsp::jget (aref ao 0) "vector") 'list)
+                    "assertedOutputs[0] matches a-seq")
+      (assert-equal '(0 1) (coerce (reality-engine-lsp::jget (aref ao 1) "vector") 'list)
+                    "assertedOutputs[1] matches b-seq"))))
 
 (defun test-json-list-is-a-file-catalog ()
   "RealityEngine_CI#677 (owner ruling 2026-12-02, option C): each json/list row

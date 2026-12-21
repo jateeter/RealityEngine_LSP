@@ -20,7 +20,7 @@
 
 (defconstant +dont-care-symbol+ -1
   "The element value that stands for \"any value\".")
-(defstruct output-vector id vector metadata timestamp provenance)
+(defstruct output-vector id vector metadata timestamp provenance asserted-outputs)
 (defstruct reality-event
   id elements initial-p active-p match-algorithm metadata next-ids output-vectors just-matched-p predecessor-chain)
 (defstruct (ces (:constructor make-ces) (:conc-name sequence-))
@@ -556,11 +556,20 @@ docs/FOLD_PLACEMENT.md)."
     out))
 
 (defun output-vector-json (output)
-  (obj "id" (output-vector-id output)
-       "vector" (vectorize (output-vector-vector output))
-       "metadata" (or (output-vector-metadata output) (obj))
-       "timestamp" (or (output-vector-timestamp output) 0)
-       "provenance" (vectorize (or (output-vector-provenance output) nil))))
+  (let ((out (obj "id" (output-vector-id output)
+                  "vector" (vectorize (output-vector-vector output))
+                  "metadata" (or (output-vector-metadata output) (obj))
+                  "timestamp" (or (output-vector-timestamp output) 0)
+                  "provenance" (vectorize (or (output-vector-provenance output) nil)))))
+    (when (output-vector-asserted-outputs output)
+      (setf (jget out "assertedOutputs")
+            (vectorize
+             (mapcar (lambda (m)
+                       (obj "outputVectorId" (output-vector-id m)
+                            "vector" (vectorize (output-vector-vector m))
+                            "provenance" (vectorize (or (output-vector-provenance m) nil))))
+                     (output-vector-asserted-outputs output)))))
+    out))
 
 (defun reality-event-json (vector)
   (obj "id" (reality-event-id vector)
@@ -950,7 +959,8 @@ was evaluated with the weaker predicate no matter what the loader recorded
                                                "sources" (vectorize
                                                           (mapcar #'output-vector-id all-outputs)))
                                 :timestamp (now-ms)
-                                :provenance (output-vector-provenance first))))))
+                                :provenance (output-vector-provenance first)
+                                :asserted-outputs all-outputs)))))
       ;; PENDING-OUTPUTS is the collection: one potential output per completed
       ;; Reality Event, gated by the arbiter rule exactly as the merge batch
       ;; always was. Enumerated in sorted sequence-id order, then output order
