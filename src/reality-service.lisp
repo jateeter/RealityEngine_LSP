@@ -5026,8 +5026,7 @@ when absent (matches C++ demo_machine_response, RealityEngine_LSP#243)."
                                                              (kline-begin-if-pending (reality-state-klines state))
                                                              (kline-list (reality-state-klines state) (q "outcome") (q "machine")
                                                                          (q "sequence") since limit
-                                                                         :kind (q "kind") :open-reason (q "openReason")
-                                                                         :chain (q "chain"))))))))))
+                                                                         :kind (q "kind") :open-reason (q "openReason"))))))))))
      ;; The Lamport clock (#296): instance UUID, Lamport value, newest step.
      (make-route "GET" "/api/engine/clock" (lambda (_ body query)
                                              (declare (ignore _ body query))
