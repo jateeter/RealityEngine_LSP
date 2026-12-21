@@ -1990,6 +1990,111 @@ asserting member walking sequences by id, not by name."
                         #'string<)
                   "the pick's metadata is exactly arbiter, combinedFrom and sources")))
 
+;;; The transition rule (RealityEngine_CI#1028, MACHINE_CONCEPT section 1;
+;;; owner, 2026-12-20). Each CES is a regular expression and the Active
+;;; attribute is a parse of it: initial events are always Active, so a word may
+;;; start at any step, and a final event presents at step t exactly when the
+;;; run of ISREs ending at t is a word. A matched event keeps nothing; the next
+;;; Active set is the initial events plus every follower of every matched
+;;; event, its own self-loop included. Letters are two-cell vectors under
+;;; equals: a = (1, 0), b = (0, 1), c = (1, 1).
+(defun rule-letter (l)
+  (ecase l (#\a (list 1 0)) (#\b (list 0 1)) (#\c (list 1 1))))
+
+(defun rule-machine (events)
+  "EVENTS: (id letter initial final (next ...))."
+  (machine-from-json
+   (reality-engine-lsp::obj
+    "id" "machine-rule" "name" "Rule" "matchAlgorithm" "equals" "arbiterRule" "passthrough"
+    "perceptualMapping" (reality-engine-lsp::obj
+                         "input" (reality-engine-lsp::obj "offset" 0 "length" 2)
+                         "output" (reality-engine-lsp::obj "offset" 2 "length" 1))
+    "sequences"
+    (reality-engine-lsp::vectorize
+     (list (reality-engine-lsp::obj
+            "id" "s" "name" "s"
+            "events"
+            (reality-engine-lsp::vectorize
+             (mapcar (lambda (e)
+                       (destructuring-bind (id letter initial final next) e
+                         (let ((l (rule-letter letter))
+                               (o (reality-engine-lsp::obj
+                                   "id" id
+                                   "isInitial" (if initial t :false)
+                                   "nextEventIds" (reality-engine-lsp::vectorize next))))
+                           (setf (gethash "elements" o)
+                                 (reality-engine-lsp::vectorize
+                                  (list (reality-engine-lsp::obj "value" (first l))
+                                        (reality-engine-lsp::obj "value" (second l)))))
+                           (when final
+                             (setf (gethash "outputEvents" o)
+                                   (reality-engine-lsp::vectorize
+                                    (list (reality-engine-lsp::obj
+                                           "id" (format nil "~A-out" id)
+                                           "vector" (reality-engine-lsp::vectorize (list 1)))))))
+                           o)))
+                     events))))))))
+
+(defun rule-sequence-result (result)
+  (gethash "s" (reality-engine-lsp::transition-result-sequence-results result)))
+
+(defun rule-presentations (events series)
+  (let ((m (rule-machine events)))
+    (loop for ch across series
+          for i from 1
+          for r = (rule-sequence-result (process-machine-input m (rule-letter ch)))
+          when (plusp (length (gethash "assertedOutputs" r)))
+            collect i)))
+
+(defun test-transition-rule-is-the-parse-of-the-expression ()
+  "RealityEngine_LSP#246, RealityEngine_CI#1028."
+  (let* ((c-star-ab-star-c '(("e1" #\c t nil ("e1" "e2" "e3" "e4"))
+                             ("e2" #\a nil nil ("e2" "e3" "e4"))
+                             ("e3" #\b nil nil ("e2" "e3" "e4"))
+                             ;; a lone c is a word, so the final c is initial as well
+                             ("e4" #\c t t ())))
+         (c-ab-c '(("e1" #\c t nil ("e2" "e3")) ("e2" #\a nil nil ("e4"))
+                   ("e3" #\b nil nil ("e4")) ("e4" #\c nil t ())))
+         (ccc '(("e1" #\c t nil ("e2")) ("e2" #\c nil nil ("e3")) ("e3" #\c nil t ())))
+         (c-star '(("e1" #\c t t ("e1"))))
+         (ab-plus '(("a" #\a t nil ("b")) ("b" #\b nil t ("b"))))
+         ;; (a+b)+c: the RealityEngine_CI#1028 probe CES (written there as (a+b)*c)
+         (ab-plus-c '(("a" #\a t nil ("a" "b" "c")) ("b" #\b t nil ("a" "b" "c")) ("c" #\c nil t ()))))
+    (dolist (c `(("c*(a+b)*c <c>" ,c-star-ab-star-c "c" (1))
+                 ("c*(a+b)*c <c,c,c>" ,c-star-ab-star-c "ccc" (1 2 3))
+                 ("c*(a+b)*c <c,a,c>" ,c-star-ab-star-c "cac" (1 3))
+                 ("c*(a+b)*c <c,a,b,c>" ,c-star-ab-star-c "cabc" (1 4))
+                 ("c*(a+b)*c <a,c>" ,c-star-ab-star-c "ac" (2))
+                 ("c(a+b)c <c,c,c>" ,c-ab-c "ccc" ())
+                 ("c(a+b)c <c,a,c>" ,c-ab-c "cac" (3))
+                 ("c(a+b)c <c,b,c>" ,c-ab-c "cbc" (3))
+                 ("ccc <c,c>" ,ccc "cc" ())
+                 ("ccc <c,c,c>" ,ccc "ccc" (3))
+                 ("ccc <c,c,a,c>" ,ccc "ccac" ())
+                 ("c* <c>" ,c-star "c" (1))
+                 ("c* <c,c,c>" ,c-star "ccc" (1 2 3))
+                 ("ab+ <a,b,b>" ,ab-plus "abb" (2 3))
+                 ("ab+ <a,b,a,b>" ,ab-plus "abab" (2 4))
+                 ("(a+b)+c <a,c,c>" ,ab-plus-c "acc" (2))
+                 ("(a+b)+c <a,c,a,c>" ,ab-plus-c "acac" (2 4))))
+      (destructuring-bind (name ces series want) c
+        (assert-equal want (rule-presentations ces series) name))))
+  ;; A matched final event is inactive at the next step unless a matched event
+  ;; passed it Active; a matched non-initial event without followers likewise;
+  ;; a final event that does not match presents nothing and passes nothing on.
+  (let ((m (rule-machine '(("a" #\a t nil ("b" "d")) ("b" #\b nil t ()) ("d" #\b nil nil ())))))
+    (process-machine-input m (rule-letter #\a))
+    (assert-equal '("b" "d")
+                  (coerce (gethash "matchedEvents" (rule-sequence-result (process-machine-input m (rule-letter #\b)))) 'list)
+                  "b and d match")
+    (assert-equal 0
+                  (length (gethash "matchedEvents" (rule-sequence-result (process-machine-input m (rule-letter #\b)))))
+                  "nothing passed b or d Active again")
+    (process-machine-input m (rule-letter #\a))
+    (let ((r (rule-sequence-result (process-machine-input m (rule-letter #\c)))))
+      (assert-equal 0 (length (gethash "assertedOutputs" r)) "an unmatched final presents nothing")
+      (assert-equal 0 (length (gethash "activatedEvents" r)) "and passes nothing on"))))
+
 (defun test-json-list-is-a-file-catalog ()
   "RealityEngine_CI#677 (owner ruling 2026-12-02, option C): each json/list row
 carries filename and relFile, and the semantics fields when the manifest has
@@ -2176,6 +2281,7 @@ comparator names, and what a load does with any other\"."
 
 (defun run-tests ()
   (test-pick-order-by-id)
+  (test-transition-rule-is-the-parse-of-the-expression)
   (test-dont-care-and-alphabet-fold)
   (test-cell-read-and-comparator-names)
   (test-json-list-is-a-file-catalog)

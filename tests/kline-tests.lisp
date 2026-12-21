@@ -105,7 +105,12 @@
            (a (kline-find recs "Linear" "abandoned" 5)))
       (assert-true c "a completed K-line opened at step 0")
       (assert-equal '("e0@0" "e1@1" "e2@2") (kline-path c) "its path is the episode")
-      (assert-equal 3 (reality-engine-lsp::jnumber (reality-engine-lsp::jget c "sustain") "through" 0) "sustain through step 3")
+      ;; A matched event keeps nothing (RealityEngine_CI#1028): e2 is not
+      ;; Active at step 3, so its sustain is the completing step alone.
+      (assert-equal 2 (reality-engine-lsp::jnumber (reality-engine-lsp::jget c "sustain") "through" 0)
+                    "the sustain is the completing step")
+      (assert-true (eq (reality-engine-lsp::jget (reality-engine-lsp::jget c "sustain") "ended") t)
+                   "and it has ended")
       (assert-true a "the second departure is abandoned")
       (let ((d (reality-engine-lsp::jget a "difference")))
         (assert-equal 0 (reality-engine-lsp::jnumber d "elementIndex" -1) "element 0 failed")
@@ -119,17 +124,29 @@
     (let ((recs (kline-records st)))
       (assert-equal 2 (length recs) "the sustain did not open a third K-line")
       (assert-true (kline-find recs "One" "completed" 3) "the next opens after a step without a match")))
-  ;; merge: the younger K-line is subsumed by the older
+  ;; merge: the younger K-line is subsumed by the older. Two open K-lines pass
+  ;; the same successor Active on one step: L1 on m0 m1 m1b, L2 on mY mZ. The
+  ;; older claims m2; the younger's claim is refused and, holding nothing, it is
+  ;; subsumed. A matched event keeps nothing (RealityEngine_CI#1028), so a merge
+  ;; is two paths reaching one event on the same step.
   (let ((st (kline-state (list (kline-machine-json "Merge" 6 16 "mg"
                                                    (list (kline-event-json "m0" '(1 0) t '("m1") nil)
-                                                         (kline-event-json "m1" '(1 0) nil '("m2") nil)
+                                                         (kline-event-json "m1" '(0 1) nil '("m1b") nil)
+                                                         (kline-event-json "m1b" '(1 1) nil '("m2") nil)
+                                                         (kline-event-json "mY" '(0 1) t '("mZ") nil)
+                                                         (kline-event-json "mZ" '(1 1) nil '("m2") nil)
                                                          (kline-event-json "m2" '(1 0) nil nil t)))))))
-    (dotimes (i 3) (kline-step st '((6 . 1))))
+    (kline-step st '((6 . 1)))           ; 0: L1 departs on m0, holds m1
+    (kline-step st '((7 . 1)))           ; 1: L1 -> m1b; L2 departs on mY, holds mZ
+    (kline-step st '((6 . 1) (7 . 1)))   ; 2: both pass m2 Active: L2 is subsumed
+    (kline-step st '((6 . 1)))           ; 3: L1's m2 completes
     (let* ((recs (kline-records st))
            (older (kline-find recs "Merge" "completed" 0))
            (younger (kline-find recs "Merge" "subsumed" 1)))
       (assert-true older "the older completes")
+      (assert-equal '("m0@0" "m1@1" "m1b@2" "m2@3") (kline-path older) "the older keeps the event")
       (assert-true younger "the younger is subsumed")
+      (assert-equal '("mY@1" "mZ@2") (kline-path younger) "on the step of the merge")
       (when (and older younger)
         (assert-equal (reality-engine-lsp::jstring older "id" "") (reality-engine-lsp::jstring younger "subsumedBy" "")
                       "subsumedBy names the older"))))
@@ -233,10 +250,26 @@
       (assert-equal (kl-get x "id") (kl-get y "chain") "RS2's member joined RS1's chain")
       (assert-equal (format nil "[\"~a\"]" (kl-get x "id")) (kl-jcs (kl-get y "fedBy")) "fed by RS1's member")
       (assert-true z "a feedback K-line opens on RS1 at step 5")
-      (assert-equal "completed" (kl-get z "outcome") "and completes")
+      ;; z holds b at step 5; b no longer stays Active by matching
+      ;; (RealityEngine_CI#1028), so the c at step 6 belongs to an earlier
+      ;; K-line's path and z is subsumed.
+      (assert-equal "subsumed" (kl-get z "outcome") "and is subsumed")
       (assert-equal (kl-get x "id") (kl-get z "continues") "it carries RS1's member on")
       (assert-equal (kl-get z "id") (kl-get z "chain") "and roots a new chain")
-      (assert-equal (format nil "[\"~a\"]" (kl-get y "id")) (kl-jcs (kl-get z "fedBy")) "fed by RS2's member")))
+      (assert-equal (format nil "[\"~a\"]" (kl-get y "id")) (kl-jcs (kl-get z "fedBy")) "fed by RS2's member"))
+    ;; Two RS2 K-lines assert at step 4: the one from step 2, still sustaining, and
+    ;; the one from step 3, completing. The feed is the newer, as on the other
+    ;; voters, so RS1's member from step 1 closes fed-back at step 5, and the c at
+    ;; step 6 completes a feedback K-line that carries it on (RealityEngine_CI#1028).
+    (let* ((recs (kline-records st))
+           (x1 (kline-find recs "RS1" "fed-back" 1))
+           (z1 (kline-find-reason recs "RS1" "feedback" 6)))
+      (assert-true x1 "RS1's member from step 1 closes fed-back")
+      (when x1 (assert-equal 5 (kl-get x1 "close" "step") "at step 5"))
+      (assert-true z1 "a feedback K-line opens on RS1 at step 6")
+      (when (and x1 z1)
+        (assert-equal "completed" (kl-get z1 "outcome") "and completes")
+        (assert-equal (kl-get x1 "id") (kl-get z1 "continues") "carrying RS1's member from step 1 on"))))
   ;; self-feed is one member, one run
   (let ((st (kline-state (list (kl-machine "Self" 0 2 1 1 "self"
                                            (list (kl-ev "s1" '(1 0) t '("s2")) (kl-ev "s2" '(1 1) nil '("s2" "s3") '(1))

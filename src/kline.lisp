@@ -871,9 +871,13 @@ flight opens an `entry` K-line (SURFACE_SPEC \"Windows\", openings)."
                                 (cond
                                   (completed-by
                                    (setf (getf touch :outcome) "completed" (getf touch :through) step)
-                                   (push (make-kl-sustain :machine name :sequence sid :event completed-by :through step
-                                                          :open-step (getf touch :open-step))
-                                         (klt-sustain tr)))
+                                   ;; Appended, as C++ push_back does: where two K-lines of one
+                                   ;; sequence assert on a step, the newer is what asserted
+                                   ;; (RealityEngine_CI#1028).
+                                   (setf (klt-sustain tr)
+                                         (append (klt-sustain tr)
+                                                 (list (make-kl-sustain :machine name :sequence sid :event completed-by
+                                                                        :through step :open-step (getf touch :open-step))))))
                                   ((null next)
                                    (if (string/= (klo-refused-by k) "")
                                        (setf (getf touch :outcome) "subsumed" (getf touch :subsumed-by) (klo-refused-by k))
@@ -936,8 +940,10 @@ flight opens an `entry` K-line (SURFACE_SPEC \"Windows\", openings)."
                                     (if (null (reality-event-next-ids ev))
                                         (progn
                                           (setf (getf touch :outcome) "completed" (getf touch :through) step)
-                                          (push (make-kl-sustain :machine name :sequence sid :event eid :through step :open-step step)
-                                                (klt-sustain tr)))
+                                          (setf (klt-sustain tr)
+                                                (append (klt-sustain tr)
+                                                        (list (make-kl-sustain :machine name :sequence sid :event eid
+                                                                               :through step :open-step step)))))
                                         (progn
                                           (dolist (n (reality-event-next-ids ev))
                                             (when (and (string/= n eid)
