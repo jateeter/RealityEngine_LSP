@@ -163,6 +163,14 @@ cell is uncontended, and otherwise names what was suppressed — a discarded age
 assessment has to stay attributable (contract 6)."
   (cond
     ((null contributions) (values 0.0d0 nil))
+    ;; -1, the don't-care a hold entry carries for an unlatched cell, abstains
+    ;; (SURFACE_SPEC 1.6.1, 1.6.3): the cell resolves over the rest, and is -1
+    ;; when every contribution abstains.
+    ((some (lambda (c) (= (contribution-value c) -1)) contributions)
+     (let ((present (remove-if (lambda (c) (= (contribution-value c) -1)) contributions)))
+       (if present
+           (resolve-cell cell instant present entry)
+           (values -1.0d0 nil))))
     ;; A single contributor resolves to itself regardless of declared rule
     ;; (contract 4.5) and needs no record.
     ((null (cdr contributions)) (values (contribution-value (first contributions)) nil))

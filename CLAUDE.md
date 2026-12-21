@@ -176,6 +176,16 @@ rebuild, three times per launch, the first time a runner comes up with a cold
   flow K-line with and without an episode, a `windowed` one and its continuation). The loader signals
   `ces-not-disjoint` for a machine whose CESs are not disjoint: boot skips it, and
   the POST routes answer 422.
+- Latched and single-shot outputs (SURFACE_SPEC 1.6.3, RealityEngine_CI#1028
+  part 2), the port of C++ `apply_output_latches`, in `src/reality-service.lisp`:
+  `machine-output-latched-p` reads `latchedOutput` from the declared machine
+  (event, CES, machine; default single-shot); `apply-output-latches` keeps
+  `held-outputs`, adds a `hold` merge entry for a region a machine does not
+  present into when it holds a latched cell, and commits `-1` into its unlatched
+  cells when no entry writes them. `resolve-cell` reads `-1` as abstaining; the
+  RE's ISRE and `assemble-perception-vector` read it as `0`; trigger dispatch,
+  coverage, packing, K-line ops and snapshot contributions skip hold entries.
+  Reset and restore clear the held cells. `test-latched-and-single-shot-outputs`.
 - The PE half (`src/isre.lisp`) records one `re-isre-composition/1` per
   completed push into `<INSTANCE_ISRE_DIR>/<pe_uuid>/` (the K-line store's
   format, keyed by the RE's commit), as RealityEngine_CPP `src/isre.cpp` does:

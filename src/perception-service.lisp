@@ -1378,6 +1378,8 @@ dispatch_triggers and TS Dispatcher.onStep: drop ops without governance
     (let ((records nil))
       (dolist (operation (jarray-list (or (jget step "mergeBatch") (arr))))
         (cond
+          ;; A hold entry asserts nothing, so it dispatches nothing (1.6.3).
+          ((eq (jget operation "hold") t))
           ((not (jobject-p (jget operation "governance")))
            (incf (perception-state-dropped-no-governance state)))
           (t
