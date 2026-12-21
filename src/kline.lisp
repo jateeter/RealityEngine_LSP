@@ -109,6 +109,22 @@
                    ((< (aref x i) (aref y i)) (return t))
                    ((> (aref x i) (aref y i)) (return nil))))))
 
+;; `heldAfter` (#1108) and a K-line's `heldBefore` (#1134): one entry per held region, ordered by (machine bytes,
+;; region offset), each {machine, region, latched: [[cell, value], ...]}.
+(defun held-json (held)
+  (vectorize
+   (mapcar (lambda (h)
+             (destructuring-bind (name offset length latched) h
+               (obj "machine" name
+                    "region" (obj "offset" offset "length" length)
+                    "latched" (vectorize (mapcar (lambda (p) (vectorize p))
+                                                 (sort (copy-list latched) #'< :key #'first))))))
+           (sort (copy-list held)
+                 (lambda (a b)
+                   (if (string= (first a) (first b))
+                       (< (second a) (second b))
+                       (octets< (first a) (first b))))))))
+
 (defun corpus-fingerprint (pairs)
   "sha256/resident-declared-v1 over PAIRS of (name . declared object)."
   (let ((lines (mapcar (lambda (p) (cons (car p) (sha256-hex (jcs (cdr p))))) pairs)))
@@ -196,7 +212,7 @@ store is first used."
 
 (defun kstore-index-line (store raw segment offset line)
   (let* ((j (parse-json raw)) (format (jstring j "format" "")))
-    (cond ((member format '("re-kline/1" "re-kline/2" "re-kline/3") :test #'string=)
+    (cond ((member format '("re-kline/1" "re-kline/2" "re-kline/3" "re-kline/4") :test #'string=)
            (let* ((v2 (string/= format "re-kline/1"))
                   (id (jstring j "id" ""))
                   (m (make-kline-meta :id id :format format
@@ -322,7 +338,7 @@ store is first used."
   (when lines
     (let* ((format (or (loop for l in lines
                              for f = (jstring l "format" "")
-                             when (member f '("re-kline/1" "re-kline/2" "re-kline/3") :test #'string=) return f)
+                             when (member f '("re-kline/1" "re-kline/2" "re-kline/3" "re-kline/4") :test #'string=) return f)
                        ""))
            (seg (kstore-active-segment store fingerprint commit format))
            (offset (kseg-bytes seg))
@@ -439,7 +455,7 @@ store is first used."
 
 (defstruct (kl-open (:conc-name klo-))
   (id "") machine sequence activator open held path (refused-by "")
-  (focal-pairs nil) (focal-active-before #()) input output
+  (focal-pairs nil) (focal-active-before #()) (focal-held-before #()) input output
   ;; re-kline/2 (SURFACE_SPEC "Windows", "Readings that pin the rules")
   (reason "departure") (rank 3) (continues "") (max-span 256)
   ;; The K-lines spliced into this one, each at the first step it qualified, as
@@ -456,6 +472,7 @@ store is first used."
 
 (defstruct (kl-step (:conc-name kst-))
   step commit isre osre ops
+  (held nil)                       ; the held output regions after this step (#1134)
   (changed (make-hash-table :test #'equal))
   (asserted (make-hash-table :test #'equal))
   (regions (make-hash-table :test #'equal)))
@@ -482,6 +499,7 @@ store is first used."
   (closed (make-hash-table :test #'equal))   ; id -> (machine sequence open-step close-step)
   (ring nil)                                 ; kl-step, oldest first
   (baseline (make-hash-table :test #'equal))
+  (baseline-held nil)                        ; held regions before the ring (#1134)
   (current (make-hash-table :test #'equal)))
 
 (defun klt-controls (tr)
@@ -552,6 +570,14 @@ store is first used."
 (defun klt-record-for (tr step)
   (find step (klt-ring tr) :key #'kst-step))
 
+(defun klt-held-at (tr machines step)
+  "The held regions of MACHINES (names) after STEP: the newest ring record at or
+before it, else the state before the ring, as heldBefore (#1134)."
+  (let ((held (klt-baseline-held tr)))
+    (dolist (r (reverse (klt-ring tr)))
+      (when (<= (kst-step r) step) (setf held (kst-held r)) (return)))
+    (held-json (remove-if-not (lambda (h) (member (first h) machines :test #'string=)) held))))
+
 (defun klt-active-at (tr machine step)
   (dolist (r (reverse (klt-ring tr)) (gethash machine (klt-baseline tr)))
     (when (<= (kst-step r) step)
@@ -589,7 +615,7 @@ store is first used."
        "outputs" (vectorize (mapcar (lambda (o) (vectorize (output-vector-vector o)))
                                     (reality-event-output-vectors event)))))
 
-(defun kline-on-step (tr step commit composed merge-batch isre osre machines fingerprint)
+(defun kline-on-step (tr step commit composed merge-batch isre osre machines fingerprint &optional held)
   "A committed step: COMPOSED is machine id -> (input . transition-result)."
   (kline-begin-if-pending tr)
   (unless (klt-capture tr) (return-from kline-on-step))
@@ -605,7 +631,7 @@ store is first used."
     (setf (klt-baseline-set tr) nil)
     ;; The step record, pushed before closes read it.
     (let ((before-of (make-hash-table :test #'equal))
-          (rec (make-kl-step :step step :commit commit :isre isre :osre osre
+          (rec (make-kl-step :step step :commit commit :isre isre :osre osre :held held
                              :ops (mapcar (lambda (op)
                                             (list (jstring op "machineName" "")
                                                   (make-region-from-json (jget op "region"))
@@ -658,13 +684,14 @@ store is first used."
           ((/= (klo-rank a) (klo-rank b)) (< (klo-rank a) (klo-rank b)))
           (t (octets< (klo-activator a) (klo-activator b))))))
 
-(defun kline-set-baseline (tr machines)
+(defun kline-set-baseline (tr machines &optional held)
   "The active lists capture starts from, read from the running MACHINES (id ->
 machine) when capture starts mid-drive and after a restore, so a path already in
 flight opens an `entry` K-line (SURFACE_SPEC \"Windows\", openings)."
   (kline-begin-if-pending tr)
   (clrhash (klt-baseline tr))
   (clrhash (klt-current tr))
+  (setf (klt-baseline-held tr) held)
   (maphash (lambda (id m) (declare (ignore id)) (setf (gethash (machine-name m) (klt-baseline tr)) (machine-actives m)))
            machines)
   (setf (klt-baseline-set tr) t))
@@ -696,7 +723,8 @@ flight opens an `entry` K-line (SURFACE_SPEC \"Windows\", openings)."
                    (setf (klo-rest k) (1- step)
                          (klo-rest-in k) (kl-cells-in (kst-isre r) (klo-input k))
                          (klo-rest-out k) (kl-cells-in (kst-osre r) (klo-output k))))
-                 (setf (klo-focal-active-before k) (actives-json (klt-active-at tr name (1- step))))
+                 (setf (klo-focal-active-before k) (actives-json (klt-active-at tr name (1- step)))
+                       (klo-focal-held-before k) (klt-held-at tr (list name) (1- step)))
                  k))
              (find-splices (k start-held)
                ;; Splices (SURFACE_SPEC "Splices", RealityEngine_CI#1103). K_i, which
@@ -1142,7 +1170,7 @@ each ticked after K's own record (SURFACE_SPEC \"Splices\", RealityEngine_CI#110
                 (from-domain (jstring sp "fromDomain" ""))
                 (open (let ((o (alexandria:copy-hash-table (jget sp "fromOpen")))) (setf (jget o "reason") "splice") o))
                 (lamport (funcall (klt-tick tr))))
-           (obj "format" "re-kline/3"
+           (obj "format" "re-kline/4"
                 "id" (format nil "~a:~d" (klt-instance tr) lamport)
                 "kind" "splice"
                 "corpus" (obj "algorithm" "sha256/resident-declared-v1" "fingerprint" (klt-fingerprint tr))
@@ -1172,6 +1200,7 @@ each ticked after K's own record (SURFACE_SPEC \"Splices\", RealityEngine_CI#110
         (truncated nil)
         (pairs (vectorize (klo-focal-pairs k)))
         (active-before (klo-focal-active-before k))
+        (held-before (or (klo-focal-held-before k) #()))
         (active-after #())
         (shared nil)
         (open-step (truncate (jnumber (klo-open k) "step" 0)))
@@ -1256,13 +1285,14 @@ each ticked after K's own record (SURFACE_SPEC \"Splices\", RealityEngine_CI#110
               (dolist (name scope)
                 (setf before (append before (klt-active-at tr name (1- open-step)))
                       after (append after (klt-active-at tr name close-step))))
-              (setf active-before (actives-json before) active-after (actives-json after)))))
+              (setf active-before (actives-json before) active-after (actives-json after)
+                    held-before (klt-held-at tr scope (1- open-step))))))
         (setf truncated t))
     (let ((completed (string= outcome "completed"))
           (open (alexandria:copy-hash-table (klo-open k))))
       (setf (jget open "reason") (klo-reason k))
       (kl-fold-runs
-       (obj "format" "re-kline/3"
+       (obj "format" "re-kline/4"
            "id" (klo-id k)
            "kind" (klo-kind k)
            "corpus" (obj "algorithm" "sha256/resident-declared-v1" "fingerprint" (klt-fingerprint tr))
@@ -1288,6 +1318,7 @@ each ticked after K's own record (SURFACE_SPEC \"Splices\", RealityEngine_CI#110
            "feedbackTruncated" (json-bool truncated)
            "sharedCells" (vectorize shared)
            "activeBefore" active-before
+           "heldBefore" held-before
            "activeAfter" active-after
            "pairs" pairs
            "outputs" (obj "outputVector" +json-null+ "mergedOutputVector" +json-null+))))))
@@ -1369,7 +1400,7 @@ step, `repeat` counting the further identical steps."
       (clrhash (klt-asserters tr))
       (clrhash (klt-rest tr))   ; every machine's rest is the zero pair again (reading 15)
       (kline-persist tr lines)
-      (setf (klt-ring tr) nil (klt-last-step tr) -1 (klt-baseline-set tr) nil)
+      (setf (klt-ring tr) nil (klt-last-step tr) -1 (klt-baseline-set tr) nil (klt-baseline-held tr) nil)
       (clrhash (klt-baseline tr))
       (clrhash (klt-current tr)))))
 
@@ -1422,6 +1453,7 @@ continue."
                               "path" (vectorize (klo-path k)) "refusedBy" (klo-refused-by k)
                               "focalPairs" (vectorize (klo-focal-pairs k))
                               "focalActiveBefore" (klo-focal-active-before k)
+                              "focalHeldBefore" (klo-focal-held-before k)
                               "focalActiveAfter" (actives-json (gethash (klo-machine k) (klt-current tr)))
                               "input" (region-obj (klo-input k)) "output" (region-obj (klo-output k))
                               "reason" (klo-reason k) "rank" (klo-rank k) "continues" (klo-continues k)
@@ -1465,6 +1497,8 @@ continue."
                                          :open (jget o "open") :path (coerce (jget o "path") 'list)
                                          :focal-pairs (coerce (jget o "focalPairs") 'list)
                                          :focal-active-before (jget o "focalActiveBefore")
+                                         ;; none in a checkpoint before re-kline/4 (#1134)
+                                         :focal-held-before (or (jget o "focalHeldBefore") #())
                                          ;; re-kline/2's window state; a re-kline-open/1 checkpoint has none.
                                          :reason (jstring o "reason" "departure") :continues (jstring o "continues" "")
                                          :spliced (coerce (or (jget o "splices") #()) 'list)
@@ -1508,6 +1542,7 @@ KLT-CAPTURE to nil, which leaves the store and its checkpoint untouched."
   (clrhash (klt-rest tr))
   (clrhash (klt-closed tr))
   (clrhash (klt-baseline tr))
+  (setf (klt-baseline-held tr) nil)
   (clrhash (klt-current tr))
   (kline-recover tr))
 
@@ -1518,7 +1553,8 @@ KLT-CAPTURE to nil, which leaves the store and its checkpoint untouched."
       (setf keep-from (min keep-from (1- (truncate (jnumber (klo-open k) "step" 0))))))
     (loop while (and (klt-ring tr) (< (kst-step (first (klt-ring tr))) keep-from))
           do (let ((r (pop (klt-ring tr))))
-               (maphash (lambda (name list) (setf (gethash name (klt-baseline tr)) list)) (kst-changed r))))
+               (maphash (lambda (name list) (setf (gethash name (klt-baseline tr)) list)) (kst-changed r))
+               (setf (klt-baseline-held tr) (kst-held r))))
     (maphash (lambda (id c) (when (< (fourth c) (1- keep-from)) (remhash id (klt-closed tr))))
              (klt-closed tr))))
 
@@ -1591,7 +1627,8 @@ KLT-CAPTURE to nil, which leaves the store and its checkpoint untouched."
       (format nil "~a~%~a"
               (jcs (obj "format" (cond ((string= format "re-kline/1") "re-kline-bundle/1")
                                        ((string= format "re-kline/2") "re-kline-bundle/2")
-                                       (t "re-kline-bundle/3"))
+                                       ((string= format "re-kline/3") "re-kline-bundle/3")
+                                       (t "re-kline-bundle/4"))
                         "source" (obj "instance" (klt-instance tr))
                         "corpus" (obj "algorithm" "sha256/resident-declared-v1" "fingerprint" (klt-fingerprint tr))
                         "controls" (let ((c (obj "klineCapture" (json-bool (klt-capture tr))
