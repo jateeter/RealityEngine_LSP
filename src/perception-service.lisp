@@ -182,6 +182,8 @@ the whole set sorted by key, per the contract."
                     (length (mqtt-mapping-registry-rules (mqtt-bridge-registry bridge))))))))))
 
 (defstruct perception-state
+  clone-previous
+  (clone-definitions (make-hash-table :test #'equal))
   engine reality-url localai-url localai-machine-dir push-records started-at
   integrations-config-path integrations-loaded-p integrations-load-error integrations source-mappings
   triggers-enabled-p trigger-dispatch-mode trigger-graphql-url envelopes-created replays-created dispatch-errors
@@ -1599,7 +1601,121 @@ the sender's echo, a well-formed {instance, lamport} in the body, else null."
            (obj "instance" (jget echo "instance") "lamport" (jget echo "lamport")))
           (t +json-null+))))
 
+;;; Clone-only composition: explicit numeric rules, never normalizedElements prose.
+(define-condition clone-composition-error (error)
+  ((status :initarg :status :reader clone-composition-status)
+   (message :initarg :message :reader clone-composition-message))
+  (:report (lambda (c s) (write-string (clone-composition-message c) s))))
+(defun clone-composition-fail (status message)
+  (error 'clone-composition-error :status status :message message))
+(defun clone-whole (v &optional (status 502))
+  (unless (and (realp v) (<= 0 v 9007199254740991) (= v (floor v)))
+    (clone-composition-fail status "invalid clone integer")) (floor v))
+(defun pe-clone-key (c) (format nil "~a/~d" (jget c "cloneId") (clone-whole (jget c "generation"))))
+(defun pe-load-clone-rules (state c)
+          (let* ((raw (http-get-json (format nil "~a/api/machines/~a/export" (perception-state-reality-url state) (path-segment (jget c "cloneId")))))
+                 (m (or (jget raw "machine") raw)) (rules nil))
+            (dolist (e (jarray-list (jget (jget m "metadata") "interconnections")))
+              (when (equal (jget e "type") "published-domain-bus-producer")
+                (let ((rs (jget e "fanoutNormalization")) (targets (jget e "targetInputElements")))
+                  (unless (and (vectorp rs) (vectorp targets) (= (length rs) (length targets)))
+                    (clone-composition-fail 422 "missing or invalid fanoutNormalization"))
+                  (dolist (r (jarray-list rs))
+                    (let ((op (jget r "op")) (n (clone-whole (jget r "outputElement") 422)))
+                      (unless (and (< n (jget (jget c "output") "length"))
+                                   (member op '("copy" "eq" "ne" "lt" "lte" "gt" "gte") :test #'equal)
+                                   (or (equal op "copy") (realp (jget r "value"))))
+                        (clone-composition-fail 422 "invalid fanout normalization rule")))
+                    (push r rules)))))
+            (unless (= (length rules) (jget (jget c "fanout") "length"))
+              (clone-composition-fail 422 "fanout normalization width mismatch"))
+            (vectorize (nreverse rules))))
+(defun pe-live-clones (state &optional definitions)
+  (let* ((base (perception-state-reality-url state))
+         (body (http-get-json (format nil "~a/api/engine/clones" base)))
+         (seen (make-hash-table :test #'equal)))
+    (unless (vectorp (jget body "clones")) (clone-composition-fail 502 "invalid clone allocation response"))
+    (let ((cs (jarray-list (jget body "clones"))))
+      (when definitions
+        (let ((live (mapcar #'pe-clone-key cs)) (cache (perception-state-clone-definitions state)))
+          (maphash (lambda (key _) (declare (ignore _))
+                     (unless (member key live :test #'equal) (remhash key cache))) cache)))
+      (dolist (c cs)
+        (let ((id (jget c "cloneId")) (block (clone-whole (jget (jget c "block") "offset"))))
+          (unless (and (stringp id) (plusp (length id)) (not (gethash id seen))
+                       (<= 20480 block 85952) (zerop (mod (- block 20480) 64))
+                       (= 64 (clone-whole (jget (jget c "block") "length"))))
+            (clone-composition-fail 502 "invalid clone allocation"))
+          (setf (gethash id seen) t) (clone-whole (jget c "generation"))
+          (loop for role in '("input" "output" "fanout") for delta from 0 by 16
+                for r = (jget c role) do
+                  (unless (and (= (+ block delta) (clone-whole (jget r "offset")))
+                               (<= (clone-whole (jget r "length")) 16))
+                    (clone-composition-fail 502 "invalid clone region"))))
+        (when definitions
+          (let* ((key (pe-clone-key c)) (cache (perception-state-clone-definitions state)))
+            (multiple-value-bind (rules present) (gethash key cache)
+              (unless present (setf rules (pe-load-clone-rules state c) (gethash key cache) rules))
+              (setf (gethash "peNormalizationRules" c) rules)))))
+      cs)))
+(defun pe-clone-generations (cs)
+  (let ((out (make-hash-table :test #'equal)))
+    (dolist (c cs out) (setf (gethash (jget c "cloneId") out) (jget c "generation")))))
+(defun pe-clone-fold (space cs)
+  (let* ((end (reduce #'max cs :key (lambda (c) (if (zerop (jget (jget c "fanout") "length")) 0 (+ (jget (jget c "fanout") "offset") (jget (jget c "fanout") "length")))) :initial-value (length space)))
+         (out (make-array end :initial-element 0d0)))
+    (replace out space)
+    (dolist (c cs)
+      (loop for r across (jget c "peNormalizationRules") for i from 0
+            for at = (+ (jget (jget c "output") "offset") (jget r "outputElement"))
+            for x = (if (< at (length space)) (elt space at) 0d0)
+            for v = (jget r "value") for op = (jget r "op")
+            do (setf (aref out (+ (jget (jget c "fanout") "offset") i))
+                     (if (equal op "copy") x
+                         (if (cond ((equal op "eq") (= x v)) ((equal op "ne") (/= x v))
+                                   ((equal op "lt") (< x v)) ((equal op "lte") (<= x v))
+                                   ((equal op "gt") (> x v)) (t (>= x v))) 1d0 0d0)))))
+    (coerce out 'list)))
+(defun pe-prepare-clones (state cs)
+  (let* ((engine (perception-state-engine state)) (previous (perception-state-clone-previous state))
+         (live (mapcar #'pe-clone-key cs)) (prior (mapcar #'pe-clone-key previous)))
+    (maphash (lambda (sid source)
+      (let ((sensor (source-sensor-id source)))
+        (when (and (stringp sensor) (<= 17 (length sensor)) (string= "clone-completion:" sensor :end2 17)
+                   (not (member (subseq sensor 17) live :test #'equal)))
+          (remhash sid (perception-engine-sources engine))))) (perception-engine-sources engine))
+    (dolist (c (append previous cs))
+      (unless (and (member (pe-clone-key c) live :test #'equal) (member (pe-clone-key c) prior :test #'equal))
+        (let ((block (jget (jget c "block") "offset")) (pv (perception-engine-persistent-vector engine)))
+          (loop for i from block below (+ block 64) do
+            (when (< i (length pv)) (setf (aref pv i) 0d0))
+            (remhash i (perception-engine-osre-fold engine))))))))
+(defun pe-route-clone-completion (state body)
+  (unless (or (nth-value 1 (gethash "cloneId" body)) (nth-value 1 (gethash "generation" body)))
+    (return-from pe-route-clone-completion body))
+  (let* ((id (jget body "cloneId")) (g (clone-whole (jget body "generation") 400)))
+    (unless (and (stringp id) (plusp (length id))) (clone-composition-fail 400 "cloneId and generation are required"))
+    (let ((c (find id (pe-live-clones state) :key (lambda (c) (jget c "cloneId")) :test #'equal)))
+      (unless c (clone-composition-fail 404 "no live clone"))
+      (unless (= g (jget c "generation")) (clone-composition-fail 409 "stale clone generation"))
+      (when (and (nth-value 1 (gethash "envelopeId" body)) (not (equal (jget body "envelopeId") (jget c "envelopeId")))) (clone-composition-fail 409 "clone envelope mismatch"))
+      (let ((r (jget c "input")) (supplied (jget body "region")) (values (jget body "values")))
+        (when (and (nth-value 1 (gethash "region" body))
+                   (not (and (equal (jget supplied "offset") (jget r "offset")) (equal (jget supplied "length") (jget r "length")))))
+          (clone-composition-fail 409 "clone input region mismatch"))
+        (unless (and (vectorp values) (= (length values) (jget r "length")) (every #'realp values))
+          (clone-composition-fail 400 "clone completion width or values invalid"))
+        (let ((out (make-hash-table :test #'equal)) (sid (concatenate 'string "clone-completion:" (pe-clone-key c))))
+          (maphash (lambda (k v) (setf (gethash k out) v)) body)
+          (setf (gethash "region" out) r (gethash "sensorId" out) sid
+                (gethash "triggerPush" out) +json-false+ (gethash "active" out) t) out)))))
+
 (defun ingest-completion (state body)
+  (handler-case (ingest-completion-base state (pe-route-clone-completion state body))
+    (clone-composition-error (e) (cons (clone-composition-status e) (obj "error" (clone-composition-message e))))
+    (error (e) (cons 502 (obj "error" (princ-to-string e))))))
+
+(defun ingest-completion-base (state body)
   ;; Returns (cons http-status body-hash) — route handler unpacks it.
   (let* ((provider (or (jstring body "provider" nil) "agent"))
          (agent (or (jstring body "agent" nil)
@@ -1611,7 +1727,7 @@ the sender's echo, a well-formed {instance, lamport} in the body, else null."
          (mapping (when mapping-id-raw (source-mapping-by-id state mapping-id-raw))))
     ;; 404 when an explicit ID was given but is not in the registry — matches CPP / AI.
     (when (and mapping-id-raw (not mapping))
-      (return-from ingest-completion
+      (return-from ingest-completion-base
         (cons 404 (obj "error" (format nil "Unknown sourceMappingId \"~a\"" mapping-id-raw)))))
     ;; Inline sourceMapping merged on top of registry entry — matches CPP / AI.
     (when (jobject-p (jget body "sourceMapping"))
@@ -2567,7 +2683,16 @@ minted per runtime, so id order would differ between runtimes
     (maphash (lambda (c entry) (setf (gethash c cells) entry)) by-cell)
     cells))
 
+(defvar *pe-clone-context* nil)
 (defun push-perception (state include-machine-results &key compact only)
+  (handler-case
+      (let ((*pe-clone-context* (pe-live-clones state t)))
+        (pe-prepare-clones state *pe-clone-context*)
+        (let ((result (push-perception-base state include-machine-results :compact compact :only only)))
+          (when (eq (jget result "success") t)
+            (setf (perception-state-clone-previous state) *pe-clone-context*)) result))
+    (error (e) (obj "success" +json-false+ "error" (princ-to-string e) "timestamp" (now-ms)))))
+(defun push-perception-base (state include-machine-results &key compact only)
   (let* ((engine (perception-state-engine state))
          ;; The push is the transition: record what this assembly resolved. A
          ;; read of /api/state assembles too, and must not count (section 4.4b).
@@ -2595,7 +2720,7 @@ minted per runtime, so id order would differ between runtimes
          ;; initial state while C++ carried its space forward, so the two
          ;; runtimes agreed on the first push and diverged on every one
          ;; after it.  The response is trimmed after the fact instead.
-         (payload (obj "vector" (vectorize vector)
+         (payload (obj "cloneGenerations" (pe-clone-generations *pe-clone-context*) "vector" (vectorize vector)
                        "matchAlgorithm" (perception-engine-match-algorithm engine)
                        "includeMachineResults" t
                        "includePerceptualSpace" t
@@ -2604,7 +2729,7 @@ minted per runtime, so id order would differ between runtimes
         (let* ((step      (http-post-json (format nil "~a/api/perceive" (perception-state-reality-url state))
                                           payload))
                (raw-ps    (numbers-from-json (or (jget step "perceptualSpace") (arr))))
-               (next-ps   (aggregate-machine-outputs raw-ps (jget step "machineResults")))
+               (next-ps   (pe-clone-fold (aggregate-machine-outputs raw-ps (jget step "machineResults")) *pe-clone-context*))
                (ts        (now-ms)))
           (when (>= (length next-ps) (perception-engine-dimension engine))
             (update-from-perceptual-space engine next-ps))

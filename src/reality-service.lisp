@@ -3916,7 +3916,24 @@ when absent (matches C++ demo_machine_response, RealityEngine_LSP#243)."
 
 (defun reality-routes (actor)
   (labels ((state-json (fn)
-             (json-response (actor-ask actor fn))))
+             (json-response (actor-ask actor fn)))
+           (clone-state-json (body fn)
+             (let ((answer (actor-ask actor
+                 (lambda (state)
+                 (block guarded-step
+                   (when (nth-value 1 (gethash "cloneGenerations" body))
+                     (let* ((g (jget body "cloneGenerations"))
+                            (live (clone-space-live (reality-state-clone-space state))))
+                       (unless (hash-table-p g)
+                         (return-from guarded-step (list :respond 400 (obj "error" "invalid clone generation snapshot"))))
+                       (when (or (/= (hash-table-count g) (length live))
+                                 (some (lambda (c) (let ((n (jget g (clone-clone-id c))))
+                                     (not (and (realp n) (= n (clone-generation c)))))) live))
+                         (return-from guarded-step (list :respond 409 (obj "error" "stale clone generation snapshot"))))))
+                   (funcall fn state))))))
+               (if (and (consp answer) (eq (car answer) :respond))
+                   (json-response (third answer) (second answer))
+                   (json-response answer)))))
     (list
      (make-route "GET" "/" (lambda (_ body query)
                              (declare (ignore _ body query))
@@ -5172,7 +5189,7 @@ when absent (matches C++ demo_machine_response, RealityEngine_LSP#243)."
              (json-response r)))))
      (make-route "POST" "/api/perceive" (lambda (_ body query)
                                           (declare (ignore _))
-                                          (state-json (lambda (state)
+                                          (clone-state-json body (lambda (state)
                                                         (let ((input (assemble-input-vector state body)))
                                                           (if input
                                                               (let ((step (process-perceptual-input
