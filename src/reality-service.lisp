@@ -614,8 +614,8 @@ trip never holds up a step (#900). Off is 503, and so is a store that cannot ans
                (after (map 'list (lambda (e) (list (jstring e "machine" "") (jstring e "sequence" "") (jstring e "event" "")
                                                     (eq (jget e "justMatched") t)))
                            (jget kl "activeAfter"))))
-          ;; A restore clears the held output cells of the machines it restores,
-          ;; as it clears their active lists (SURFACE_SPEC 1.6.3).
+          ;; A restore replaces the held output cells of the machines it restores,
+          ;; as it replaces their active lists (SURFACE_SPEC 1.6.3, #1108).
           (let ((held (reality-state-held-outputs state)))
             (when held
               (dolist (name scope)
@@ -623,6 +623,8 @@ trip never holds up a step (#900). Off is 503, and so is a store that cannot ans
                   (when m
                     (loop for key in (loop for k being the hash-keys of held collect k)
                           when (string= (car key) (machine-id m)) do (remhash key held)))))))
+;; The held output cells come back with the active lists (#1108).
+          (restore-held state scope (jget kl "heldAfter"))
           ;; Each scoped machine's events take exactly the listed state; restored
           ;; events start a fresh predecessor chain (a snapshot carries none).
           (dolist (name scope)
@@ -2383,6 +2385,50 @@ where no entry writes them."
                        do (push (+ (cdr key) i) dont-care))))))))
     (values merge-batch dont-care)))
 
+;; A snapshot keeps the held output cells and a restore re-instantiates them
+;; (SURFACE_SPEC "The snapshot body", `heldAfter`; RealityEngine_CI#1108).
+(defun held-snapshot (state)
+  "One (machine-name offset length latched) per region a resident machine has
+presented into since the last reset; LATCHED is its latched cells as absolute
+(cell value) pairs, ascending."
+  (let ((held (reality-state-held-outputs state)) out)
+    (when held
+      (maphash (lambda (key entry)
+                 (when (gethash (car key) (reality-state-machines state))
+                   (destructuring-bind (name transformation length vals latched) entry
+                     (declare (ignore transformation))
+                     (push (list name (cdr key) length
+                                 (loop for v in vals for l in latched for i from 0
+                                       when l collect (list (+ (cdr key) i) v)))
+                           out))))
+               held))
+    out))
+
+(defun restore-held (state names held-json)
+  "Install HELD-JSON (a snapshot's `heldAfter`) for the machines named in NAMES."
+  (let ((by-name (make-hash-table :test #'equal))
+        (held (or (reality-state-held-outputs state)
+                  (setf (reality-state-held-outputs state) (make-hash-table :test #'equal)))))
+    (maphash (lambda (_ m) (declare (ignore _)) (setf (gethash (machine-name m) by-name) m))
+             (reality-state-machines state))
+    (loop for e across (if (vectorp held-json) held-json #())
+          for name = (jstring e "machine" "")
+          for m = (and (member name names :test #'string=) (gethash name by-name))
+          for region = (jget e "region")
+          for offset = (and region (round (jnumber region "offset" 0)))
+          for length = (and region (round (jnumber region "length" 0)))
+          when (and m length (plusp length))
+            do (let ((vals (make-list length :initial-element -1.0d0))
+                     (latched (make-list length :initial-element nil)))
+                 (loop for p across (or (jget e "latched") #())
+                       for i = (- (round (aref p 0)) offset)
+                       when (< -1 i length)
+                         do (setf (nth i vals) (coerce (aref p 1) 'double-float)
+                                  (nth i latched) t))
+                 (setf (gethash (cons (machine-id m) offset) held)
+                       (list name (output-merge-name (machine-output-merge-transformation m))
+                             length vals latched))))))
+
 (defun bus-merge-operation-json (machine bus pending-outputs)
   "The merge entry of MACHINE's CESs bound to BUS: their outputs folded under
 `or` onto the bus's output region (SURFACE_SPEC \"Re-deployment\", #972)."
@@ -2852,11 +2898,15 @@ always treated presence as activation; this runtime is the one that differed."
                           :output-vector-id "0"
                           :rag-status-code rag)
                          (gethash cell by-cell)))
-          (push (obj "offset" (region-offset region)
-                     "length" (region-length region)
-                     "machineId" (jstring operation "machineId" "")
-                     "type" "output")
-                active-regions)))
+          ;; A hold entry is read only by the arbiter and the fold (SURFACE_SPEC
+          ;; 1.6.3): the machine presented nothing this step, so its held region
+          ;; is not an active region (RealityEngine_CI#1108).
+          (unless (eq (jget operation "hold") t)
+            (push (obj "offset" (region-offset region)
+                       "length" (region-length region)
+                       "machineId" (jstring operation "machineId" "")
+                       "type" "output")
+                  active-regions))))
       (multiple-value-bind (resolved records)
           (resolve-all by-cell (reality-state-step-count state))
         ;; OSRE(n) observation point. The corpus's output for this step exists as
@@ -3014,7 +3064,8 @@ always treated presence as activation; this runtime is the one that differed."
         ;; contributions and clock, whether or not K-line capture is on.
         (snapshot-retain (reality-state-snapshot-retention state) (jnumber isre "stepNumber" 0)
                          (state-instance-uuid state) lamport isre osre
-                         kline-ops (reality-state-machines state) (or (reality-state-history-limit state) 250)))
+                         kline-ops (reality-state-machines state) (or (reality-state-history-limit state) 250)
+                         :held (held-snapshot state)))
       (tick-step-phase state 3)                             ; B4: pair committed
       ;; The pair is committed: the step's completion point (#375).
       (signal-step-completed state (jnumber isre "stepNumber" 0))

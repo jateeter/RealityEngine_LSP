@@ -26,12 +26,12 @@ This repo contains the Common Lisp Reality Engine and Perception Engine implemen
 ## Runtime snapshots (RealityEngine_CI#287)
 
 `src/snapshot.lisp` keeps, for every retained step (`historyLimit`), the active list after it,
-its contributions and its clock, whether or not K-line capture is on, and serves
+its held output cells, its contributions and its clock, whether or not K-line capture is on, and serves
 `POST /api/runtime/snapshot`, `GET /api/runtime/snapshots`,
 `GET`/`DELETE /api/runtime/snapshot/:id` and `POST /api/runtime/restore`
 (SURFACE_SPEC "K-lines and runtime snapshots"). A body is `re-snapshot/1`, its id
 the hex of its digest (JCS without the clocks' instance and lamport), so the same
-state has the same id on every runtime. Restore re-establishes the controls, the
+state has the same id on every runtime. Restore re-establishes the held output cells (`heldAfter`, #1108), the controls, the
 overrides and `activeAfter`; a corpus scope also replaces the history and the
 step count. A restore is a reset for K-line capture. `RE_SNAPSHOT_STORE` is
 `memory` (default), `file:<dir>`, `qdrant:<https url>` or `off` (503 on all six).
@@ -185,7 +185,10 @@ rebuild, three times per launch, the first time a runner comes up with a cold
   cells when no entry writes them. `resolve-cell` reads `-1` as abstaining; the
   RE's ISRE and `assemble-perception-vector` read it as `0`; trigger dispatch,
   coverage, packing, K-line ops and snapshot contributions skip hold entries.
-  Reset and restore clear the held cells. `test-latched-and-single-shot-outputs`.
+  Reset clears the held cells; a snapshot keeps them (`heldAfter`, `held-snapshot`)
+  and a restore re-instantiates them (`restore-held`; SURFACE_SPEC 1.6.5,
+  RealityEngine_CI#1108). A hold entry adds no `activeRegions` entry (#1108).
+  `test-latched-and-single-shot-outputs`.
 - The PE half (`src/isre.lisp`) records one `re-isre-composition/1` per
   completed push into `<INSTANCE_ISRE_DIR>/<pe_uuid>/` (the K-line store's
   format, keyed by the RE's commit), as RealityEngine_CPP `src/isre.cpp` does:

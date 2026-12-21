@@ -2353,7 +2353,28 @@ comparator names, and what a load does with any other\"."
         (assert-equal 1 (holds (perceive state 0)) "still held")
         (reality-engine-lsp::reset-reality-state state)
         (assert-equal 0 (holds (perceive state 0)) "reset clears the held cells")
-        (assert-equal 0 (round (cell state 10)) "nothing held after reset"))))
+        (assert-equal 0 (round (cell state 10)) "nothing held after reset"))
+      ;; A snapshot keeps the held cells and a restore re-instantiates them
+      ;; (`heldAfter`, RealityEngine_CI#1108).
+      (let ((state (run tr)))
+        (perceive state 1)
+        (let ((json (reality-engine-lsp::held-json (reality-engine-lsp::held-snapshot state))))
+          (assert-equal "[{\"latched\":[[10,1],[11,0]],\"machine\":\"L\",\"region\":{\"length\":2,\"offset\":10}}]"
+                        (reality-engine-lsp::jcs json) "heldAfter")
+          (reality-engine-lsp::reset-reality-state state)
+          (reality-engine-lsp::restore-held state '("other") json)
+          (assert-equal nil (reality-engine-lsp::held-snapshot state) "out of scope: nothing installed")
+          (reality-engine-lsp::restore-held state '("L") json)
+          (assert-equal 1 (holds (perceive state 0)) "the restored latch holds")
+          (assert-equal '(1 0) (list (round (cell state 10)) (round (cell state 11))) "the held values")))
+      (let ((state (run "")))
+        (perceive state 1)
+        (let ((json (reality-engine-lsp::held-json (reality-engine-lsp::held-snapshot state))))
+          (reality-engine-lsp::reset-reality-state state)
+          (reality-engine-lsp::restore-held state '("L") json)
+          (assert-equal nil (perceive state 0) "no entry for an unlatched region")
+          (assert-equal '(-1 -1) (list (round (cell state 10)) (round (cell state 11)))
+                        "the restored unlatched region is committed -1")))))
   ;; The arbiter reads -1 as an abstention.
   (flet ((c (v o) (reality-engine-lsp::make-contribution :cell 3 :value v :provider "machine" :origin-id o
                                                           :ces-id "s" :output-vector-id "0" :rag-status-code nil)))
