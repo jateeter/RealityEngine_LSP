@@ -135,8 +135,11 @@
 ;;
 ;; The same corpus walked by:
 ;;   RealityEngine_CPP/tests/e2e_ai_trigger_dispatch.cpp
-;; reports 1058/5126/4251/4251 (recursive walk incl. machines/domains/) — pinning the same counters here catches any
-;; LSP-side drift in process-machine-input or resolve-governance.  And the
+;; is held to the corpus's own declaration, never a pinned count (owner,
+;; 2026-12-20; RealityEngine_CI#1101, #265): RealityEngine_Machines
+;; scripts/trigger_dispatch_inventory.py gives the machines with triggers and their
+;; input sequences. What the engines produce from them is judged by the five voters'
+;; agreement in the regression; here the RE and PE paths must agree with each other.  And the
 ;; Yuma 3-tick cascade (AGX051→AGX055→AgYieldOptimizationAI) asserts the
 ;; same mergeBatch shapes both other runtimes already enforce.
 
@@ -145,6 +148,22 @@
 ;; frozen in June 2026, so a probe that found it would have run these tests
 ;; against a corpus nobody maintains — silently, since a fallback that hits
 ;; looks exactly like one that does not.
+(defvar *re-walk-counts* nil
+  "The RE path's (machines sequences outputs envelopes), for the PE path to agree with.")
+
+(defun corpus-trigger-inventory (machines-dir)
+  "The corpus validator's {machinesWithTriggers, inputSequences}, or NIL when it
+cannot run beside MACHINES-DIR."
+  (let ((script (merge-pathnames "../scripts/trigger_dispatch_inventory.py"
+                                 (uiop:ensure-directory-pathname machines-dir))))
+    (when (probe-file script)
+      (multiple-value-bind (out err code)
+          (uiop:run-program (list "python3" (namestring (probe-file script))
+                                  "--machines" (namestring machines-dir))
+                            :output :string :error-output nil :ignore-error-status t)
+        (declare (ignore err))
+        (when (eql code 0) (reality-engine-lsp::parse-json out))))))
+
 (defparameter +corpus-machines-dir+
   (let ((env-dir (uiop:getenv "RE_MACHINES_DIR")))
     (or (and env-dir (plusp (length env-dir)) (probe-file (uiop:ensure-directory-pathname env-dir)))
@@ -3514,14 +3533,17 @@ comparator names, and what a load does with any other\"."
          (dolist (f (subseq failures 0 (min 10 (length failures))))
            (format *error-output* "  - ~a~%" f)))
        (assert-equal nil failures "AiTriggerDispatch parity — corpus walk must produce no failures")
-       ;; Counter parity — same numbers reported by:
-       ;;   RealityEngine_CPP e2e_ai_trigger_dispatch            (C++ exec)
-       (format t "~&[parity] LSP walked corpus: machines=~a sequences=~a outputs=~a envelopes=~a (CPP target: 1058/5126/4251/4251)~%"
+       (format t "~&[parity] LSP walked corpus: machines=~a sequences=~a outputs=~a envelopes=~a~%"
                machines sequences outputs envelopes)
-       (assert-equal 1058  machines  "AiTriggerDispatch parity — machinesWithTriggers != 1058 (CPP value)")
-       (assert-equal 5126 sequences "AiTriggerDispatch parity — inputSequencesRun  != 5126 (CPP value)")
-       (assert-equal 4251 outputs   "AiTriggerDispatch parity — outputsProduced    != 4251 (CPP value)")
-       (assert-equal 4251 envelopes "AiTriggerDispatch parity — envelopesResolved  != 4251 (CPP value)"))
+       (let ((inventory (corpus-trigger-inventory +corpus-machines-dir+)))
+         (assert-true inventory "the corpus validator scripts/trigger_dispatch_inventory.py did not run")
+         (when inventory
+           (assert-equal (reality-engine-lsp::jnumber inventory "machinesWithTriggers" -1) machines
+                         "AiTriggerDispatch — machines with triggers walked != the corpus's declaration")
+           (assert-equal (reality-engine-lsp::jnumber inventory "inputSequences" -1) sequences
+                         "AiTriggerDispatch — input sequences walked != the corpus's declaration")))
+       (assert-true (plusp envelopes) "AiTriggerDispatch — the walk resolved no envelope")
+       (setf *re-walk-counts* (list machines sequences outputs envelopes)))
 
      ;; PE dispatch parity — same corpus and counts, but exercised through the
      ;; PE-owned dispatch ledger path that records async bridge envelopes after
@@ -3537,14 +3559,14 @@ comparator names, and what a load does with any other\"."
          (format *error-output* "~&[parity] PE dispatch failures (first 10):~%")
          (dolist (f (subseq failures 0 (min 10 (length failures))))
            (format *error-output* "  - ~a~%" f)))
-       (format t "~&[parity] LSP PE dispatch corpus: machines=~a sequences=~a outputs=~a records=~a (CPP target: 1058/5126/4251/4251)~%"
+       (format t "~&[parity] LSP PE dispatch corpus: machines=~a sequences=~a outputs=~a records=~a~%"
                machines sequences outputs records)
        (assert-equal nil failures "PE dispatch parity — corpus walk must produce no failures")
-       (assert-equal 1058  machines  "PE dispatch parity — machinesWithTriggers != 1058 (CPP value)")
-       (assert-equal 5126 sequences "PE dispatch parity — inputSequencesRun  != 5126 (CPP value)")
-       (assert-equal 4251 outputs   "PE dispatch parity — outputsProduced    != 4251 (CPP value)")
-       (assert-equal 4251 records   "PE dispatch parity — ledger records      != 4251 (CPP envelopesResolved)")
-       (assert-equal 4251
+       ;; The PE path walks what the RE path walked, and records an envelope for
+       ;; each one the RE path resolved; the ledger and its counter agree.
+       (assert-equal *re-walk-counts* (list machines sequences outputs records)
+                     "PE dispatch parity — the PE path differs from the RE path (machines sequences outputs envelopes)")
+       (assert-equal records
                      (reality-engine-lsp::perception-state-envelopes-created pe-state)
                      "PE dispatch parity — envelopesCreated counter drifted"))
 
