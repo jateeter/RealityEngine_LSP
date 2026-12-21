@@ -882,12 +882,19 @@ our dimension — grow to match rather than truncating to it."
                    do (setf (aref assembled i) (clamp-cell value)
                             (sbit source-wrote i) 1
                             (svref writer i) source))))))
+    ;; A don't-care the RE committed (SURFACE_SPEC 1.6.3) never reaches the
+    ;; ISRE: a cell no source wrote presents 0 (1.6.2).
+    (dotimes (i dimension)
+      (when (and (= (aref assembled i) -1) (zerop (sbit source-wrote i)))
+        (setf (aref assembled i) 0.0d0)))
     ;; A source on an OSRE cell is folded with the OSRE value rather than
     ;; replacing it: by the cell's declared arbitration rule where the registry
     ;; declares one, else by the writing machine's operator (section 4.4b,
     ;; CI#525). Every fold is returned as a record; only a push records it.
+    ;; A don't-care OSRE cell abstains: the source's value stands (1.6.3).
     (maphash (lambda (cell entry)
-               (when (and (>= cell 0) (< cell dimension) (= 1 (sbit source-wrote cell)) pv (< cell (length pv)))
+               (when (and (>= cell 0) (< cell dimension) (= 1 (sbit source-wrote cell)) pv (< cell (length pv))
+                          (/= (elt pv cell) -1))
                  (multiple-value-bind (resolved record)
                      (fold-source-osre cell (svref writer cell) (aref assembled cell)
                                        (if (consp entry) (car entry) "")

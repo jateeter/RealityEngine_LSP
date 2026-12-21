@@ -135,8 +135,11 @@
 ;;
 ;; The same corpus walked by:
 ;;   RealityEngine_CPP/tests/e2e_ai_trigger_dispatch.cpp
-;; reports 1058/5126/4251/4251 (recursive walk incl. machines/domains/) — pinning the same counters here catches any
-;; LSP-side drift in process-machine-input or resolve-governance.  And the
+;; is held to the corpus's own declaration, never a pinned count (owner,
+;; 2026-12-20; RealityEngine_CI#1101, #265): RealityEngine_Machines
+;; scripts/trigger_dispatch_inventory.py gives the machines with triggers and their
+;; input sequences. What the engines produce from them is judged by the five voters'
+;; agreement in the regression; here the RE and PE paths must agree with each other.  And the
 ;; Yuma 3-tick cascade (AGX051→AGX055→AgYieldOptimizationAI) asserts the
 ;; same mergeBatch shapes both other runtimes already enforce.
 
@@ -145,6 +148,22 @@
 ;; frozen in June 2026, so a probe that found it would have run these tests
 ;; against a corpus nobody maintains — silently, since a fallback that hits
 ;; looks exactly like one that does not.
+(defvar *re-walk-counts* nil
+  "The RE path's (machines sequences outputs envelopes), for the PE path to agree with.")
+
+(defun corpus-trigger-inventory (machines-dir)
+  "The corpus validator's {machinesWithTriggers, inputSequences}, or NIL when it
+cannot run beside MACHINES-DIR."
+  (let ((script (merge-pathnames "../scripts/trigger_dispatch_inventory.py"
+                                 (uiop:ensure-directory-pathname machines-dir))))
+    (when (probe-file script)
+      (multiple-value-bind (out err code)
+          (uiop:run-program (list "python3" (namestring (probe-file script))
+                                  "--machines" (namestring machines-dir))
+                            :output :string :error-output nil :ignore-error-status t)
+        (declare (ignore err))
+        (when (eql code 0) (reality-engine-lsp::parse-json out))))))
+
 (defparameter +corpus-machines-dir+
   (let ((env-dir (uiop:getenv "RE_MACHINES_DIR")))
     (or (and env-dir (plusp (length env-dir)) (probe-file (uiop:ensure-directory-pathname env-dir)))
@@ -1969,7 +1988,122 @@ asserting member walking sequences by id, not by name."
                   (sort (loop for k being the hash-keys of (reality-engine-lsp::output-vector-metadata pick)
                               collect k)
                         #'string<)
-                  "the pick's metadata is exactly arbiter, combinedFrom and sources")))
+                  "the pick's metadata is exactly arbiter, combinedFrom and sources")
+    ;; Owner ruling 2026-12-20 (RealityEngine_Machines#164 Reading 2):
+    ;; machineOutput carries every asserting member in assertedOutputs in
+    ;; canonical fold order, without modifying metadata.
+    (let* ((json (reality-engine-lsp::output-vector-json pick))
+           (ao (reality-engine-lsp::jget json "assertedOutputs")))
+      (assert-equal 2 (length ao) "assertedOutputs carries both asserting members")
+      (assert-equal '(1 0) (coerce (reality-engine-lsp::jget (aref ao 0) "vector") 'list)
+                    "assertedOutputs[0] matches a-seq")
+      (assert-equal '(0 1) (coerce (reality-engine-lsp::jget (aref ao 1) "vector") 'list)
+                    "assertedOutputs[1] matches b-seq"))))
+
+;;; The transition rule (RealityEngine_CI#1028, MACHINE_CONCEPT section 1;
+;;; owner, 2026-12-20). Each CES is a regular expression and the Active
+;;; attribute is a parse of it: initial events are always Active, so a word may
+;;; start at any step, and a final event presents at step t exactly when the
+;;; run of ISREs ending at t is a word. A matched event keeps nothing; the next
+;;; Active set is the initial events plus every follower of every matched
+;;; event, its own self-loop included. Letters are two-cell vectors under
+;;; equals: a = (1, 0), b = (0, 1), c = (1, 1).
+(defun rule-letter (l)
+  (ecase l (#\a (list 1 0)) (#\b (list 0 1)) (#\c (list 1 1))))
+
+(defun rule-machine (events)
+  "EVENTS: (id letter initial final (next ...))."
+  (machine-from-json
+   (reality-engine-lsp::obj
+    "id" "machine-rule" "name" "Rule" "matchAlgorithm" "equals" "arbiterRule" "passthrough"
+    "perceptualMapping" (reality-engine-lsp::obj
+                         "input" (reality-engine-lsp::obj "offset" 0 "length" 2)
+                         "output" (reality-engine-lsp::obj "offset" 2 "length" 1))
+    "sequences"
+    (reality-engine-lsp::vectorize
+     (list (reality-engine-lsp::obj
+            "id" "s" "name" "s"
+            "events"
+            (reality-engine-lsp::vectorize
+             (mapcar (lambda (e)
+                       (destructuring-bind (id letter initial final next) e
+                         (let ((l (rule-letter letter))
+                               (o (reality-engine-lsp::obj
+                                   "id" id
+                                   "isInitial" (if initial t :false)
+                                   "nextEventIds" (reality-engine-lsp::vectorize next))))
+                           (setf (gethash "elements" o)
+                                 (reality-engine-lsp::vectorize
+                                  (list (reality-engine-lsp::obj "value" (first l))
+                                        (reality-engine-lsp::obj "value" (second l)))))
+                           (when final
+                             (setf (gethash "outputEvents" o)
+                                   (reality-engine-lsp::vectorize
+                                    (list (reality-engine-lsp::obj
+                                           "id" (format nil "~A-out" id)
+                                           "vector" (reality-engine-lsp::vectorize (list 1)))))))
+                           o)))
+                     events))))))))
+
+(defun rule-sequence-result (result)
+  (gethash "s" (reality-engine-lsp::transition-result-sequence-results result)))
+
+(defun rule-presentations (events series)
+  (let ((m (rule-machine events)))
+    (loop for ch across series
+          for i from 1
+          for r = (rule-sequence-result (process-machine-input m (rule-letter ch)))
+          when (plusp (length (gethash "assertedOutputs" r)))
+            collect i)))
+
+(defun test-transition-rule-is-the-parse-of-the-expression ()
+  "RealityEngine_LSP#246, RealityEngine_CI#1028."
+  (let* ((c-star-ab-star-c '(("e1" #\c t nil ("e1" "e2" "e3" "e4"))
+                             ("e2" #\a nil nil ("e2" "e3" "e4"))
+                             ("e3" #\b nil nil ("e2" "e3" "e4"))
+                             ;; a lone c is a word, so the final c is initial as well
+                             ("e4" #\c t t ())))
+         (c-ab-c '(("e1" #\c t nil ("e2" "e3")) ("e2" #\a nil nil ("e4"))
+                   ("e3" #\b nil nil ("e4")) ("e4" #\c nil t ())))
+         (ccc '(("e1" #\c t nil ("e2")) ("e2" #\c nil nil ("e3")) ("e3" #\c nil t ())))
+         (c-star '(("e1" #\c t t ("e1"))))
+         (ab-plus '(("a" #\a t nil ("b")) ("b" #\b nil t ("b"))))
+         ;; (a+b)+c: the RealityEngine_CI#1028 probe CES (written there as (a+b)*c)
+         (ab-plus-c '(("a" #\a t nil ("a" "b" "c")) ("b" #\b t nil ("a" "b" "c")) ("c" #\c nil t ()))))
+    (dolist (c `(("c*(a+b)*c <c>" ,c-star-ab-star-c "c" (1))
+                 ("c*(a+b)*c <c,c,c>" ,c-star-ab-star-c "ccc" (1 2 3))
+                 ("c*(a+b)*c <c,a,c>" ,c-star-ab-star-c "cac" (1 3))
+                 ("c*(a+b)*c <c,a,b,c>" ,c-star-ab-star-c "cabc" (1 4))
+                 ("c*(a+b)*c <a,c>" ,c-star-ab-star-c "ac" (2))
+                 ("c(a+b)c <c,c,c>" ,c-ab-c "ccc" ())
+                 ("c(a+b)c <c,a,c>" ,c-ab-c "cac" (3))
+                 ("c(a+b)c <c,b,c>" ,c-ab-c "cbc" (3))
+                 ("ccc <c,c>" ,ccc "cc" ())
+                 ("ccc <c,c,c>" ,ccc "ccc" (3))
+                 ("ccc <c,c,a,c>" ,ccc "ccac" ())
+                 ("c* <c>" ,c-star "c" (1))
+                 ("c* <c,c,c>" ,c-star "ccc" (1 2 3))
+                 ("ab+ <a,b,b>" ,ab-plus "abb" (2 3))
+                 ("ab+ <a,b,a,b>" ,ab-plus "abab" (2 4))
+                 ("(a+b)+c <a,c,c>" ,ab-plus-c "acc" (2))
+                 ("(a+b)+c <a,c,a,c>" ,ab-plus-c "acac" (2 4))))
+      (destructuring-bind (name ces series want) c
+        (assert-equal want (rule-presentations ces series) name))))
+  ;; A matched final event is inactive at the next step unless a matched event
+  ;; passed it Active; a matched non-initial event without followers likewise;
+  ;; a final event that does not match presents nothing and passes nothing on.
+  (let ((m (rule-machine '(("a" #\a t nil ("b" "d")) ("b" #\b nil t ()) ("d" #\b nil nil ())))))
+    (process-machine-input m (rule-letter #\a))
+    (assert-equal '("b" "d")
+                  (coerce (gethash "matchedEvents" (rule-sequence-result (process-machine-input m (rule-letter #\b)))) 'list)
+                  "b and d match")
+    (assert-equal 0
+                  (length (gethash "matchedEvents" (rule-sequence-result (process-machine-input m (rule-letter #\b)))))
+                  "nothing passed b or d Active again")
+    (process-machine-input m (rule-letter #\a))
+    (let ((r (rule-sequence-result (process-machine-input m (rule-letter #\c)))))
+      (assert-equal 0 (length (gethash "assertedOutputs" r)) "an unmatched final presents nothing")
+      (assert-equal 0 (length (gethash "activatedEvents" r)) "and passes nothing on"))))
 
 (defun test-json-list-is-a-file-catalog ()
   "RealityEngine_CI#677 (owner ruling 2026-12-02, option C): each json/list row
@@ -2155,8 +2289,85 @@ comparator names, and what a load does with any other\"."
          (event (gethash "a" (reality-engine-lsp::sequence-vectors (gethash "s" (reality-engine-lsp::machine-sequences g))))))
     (assert-true (reality-engine-lsp::match-reality-event event (list 0.7d0)) "an unknown name matches as gte")))
 
+;;; Latched and single-shot outputs (SURFACE_SPEC 1.6.3, RealityEngine_CI#1028
+;;; part 2), the cases of C++ verify_latched_outputs.
+(defun latch-machine (machine-decl sequence-decl event-decl)
+  (machine-from-json
+   (reality-engine-lsp::parse-json
+    (format nil "{\"version\": \"1.0.0\", \"machine\": {\"name\": \"L\"~a, \"perceptualMapping\": {\"input\": {\"offset\": 0, \"length\": 1}, \"output\": {\"offset\": 10, \"length\": 2}}, \"sequences\": [{\"id\": \"s\"~a, \"events\": [{\"id\": \"e\", \"isInitial\": true~a, \"elements\": [{\"value\": 1}], \"outputEvents\": [{\"id\": \"o\", \"vector\": [1, 0]}]}]}]}}"
+            machine-decl sequence-decl event-decl))
+   "machine-l"))
+
+(defun test-latched-and-single-shot-outputs ()
+  (let ((tr ", \"latchedOutput\": true")
+        (fa ", \"latchedOutput\": false"))
+    (flet ((latched (m s e)
+             (reality-engine-lsp::machine-output-latched-p (latch-machine m s e) "s" "e")))
+      (assert-equal nil (latched "" "" "") "declared nowhere: single-shot")
+      (assert-equal t (latched tr "" "") "the machine's declaration")
+      (assert-equal nil (latched tr fa "") "the CES's over the machine's")
+      (assert-equal t (latched fa fa tr) "the event's over the CES's")
+      (assert-equal nil (latched tr "" fa) "the event's over the machine's"))
+    (labels ((run (decl)
+               (let ((state (make-test-state 16)))
+                 (reality-engine-lsp::put-machine state (latch-machine decl "" ""))
+                 state))
+             (perceive (state v)
+               (fold-batch (fold-step state (list v))))
+             (cell (state i) (aref (reality-engine-lsp::reality-state-perceptual-space state) i))
+             (holds (batch) (count-if (lambda (op) (eq (reality-engine-lsp::jget op "hold") t)) batch))
+             (last-nonzero (state history)
+               (mapcar (lambda (c) (list (reality-engine-lsp::jget c "index") (reality-engine-lsp::jget c "value")))
+                       (reality-engine-lsp::jarray-list
+                        (reality-engine-lsp::jget (car (last (funcall history state))) "nonZero")))))
+      ;; Single-shot: presented, then -1 with no entry, kept by a matching final.
+      (let ((state (run "")))
+        (perceive state 1)
+        (assert-equal '(1 0) (list (round (cell state 10)) (round (cell state 11))) "presented")
+        (assert-equal nil (perceive state 0) "no entry at t+1")
+        (assert-equal '(-1 -1) (list (round (cell state 10)) (round (cell state 11))) "-1 at t+1")
+        (assert-equal '((10 -1) (11 -1))
+                      (mapcar (lambda (c) (list (first c) (round (second c))))
+                              (last-nonzero state #'reality-engine-lsp::reality-state-osre-history))
+                      "the OSRE carries the -1")
+        (perceive state 0)
+        (assert-equal -1 (round (cell state 10)) "stays -1")
+        (assert-true (notany (lambda (c) (= (second c) -1))
+                             (last-nonzero state #'reality-engine-lsp::reality-state-isre-history))
+                     "no -1 in an ISRE")
+        (perceive state 1)
+        (perceive state 1)
+        (assert-equal 1 (round (cell state 10)) "a final matching the next step keeps the cell"))
+      ;; Latched: a hold entry re-presents the held values until reset.
+      (let ((state (run tr)))
+        (perceive state 1)
+        (let* ((batch (perceive state 0))
+               (h (first batch)))
+          (assert-equal '(1 1) (list (holds batch) (length batch)) "one hold entry")
+          (assert-equal '(nil nil (1 0))
+                        (list (reality-engine-lsp::jarray-list (reality-engine-lsp::jget h "sequenceIds"))
+                              (reality-engine-lsp::jarray-list (reality-engine-lsp::jget h "provenance"))
+                              (mapcar #'round (reality-engine-lsp::jarray-list (reality-engine-lsp::jget h "values"))))
+                        "the hold entry carries the held values and no assertion")
+          (assert-equal '(1 0) (list (round (cell state 10)) (round (cell state 11))) "held"))
+        (assert-equal 1 (holds (perceive state 0)) "still held")
+        (reality-engine-lsp::reset-reality-state state)
+        (assert-equal 0 (holds (perceive state 0)) "reset clears the held cells")
+        (assert-equal 0 (round (cell state 10)) "nothing held after reset"))))
+  ;; The arbiter reads -1 as an abstention.
+  (flet ((c (v o) (reality-engine-lsp::make-contribution :cell 3 :value v :provider "machine" :origin-id o
+                                                          :ces-id "s" :output-vector-id "0" :rag-status-code nil)))
+    (let ((entry (list :rule "MIN")))
+      (declare (ignorable entry))
+      (assert-equal 0.4d0 (reality-engine-lsp::resolve-cell 3 0 (list (c -1.0d0 "a") (c 0.4d0 "b")) nil)
+                    "-1 abstains")
+      (assert-equal -1.0d0 (reality-engine-lsp::resolve-cell 3 0 (list (c -1.0d0 "a") (c -1.0d0 "b")) nil)
+                    "every contribution abstains: -1"))))
+
 (defun run-tests ()
+  (test-latched-and-single-shot-outputs)
   (test-pick-order-by-id)
+  (test-transition-rule-is-the-parse-of-the-expression)
   (test-dont-care-and-alphabet-fold)
   (test-cell-read-and-comparator-names)
   (test-json-list-is-a-file-catalog)
@@ -3514,14 +3725,17 @@ comparator names, and what a load does with any other\"."
          (dolist (f (subseq failures 0 (min 10 (length failures))))
            (format *error-output* "  - ~a~%" f)))
        (assert-equal nil failures "AiTriggerDispatch parity — corpus walk must produce no failures")
-       ;; Counter parity — same numbers reported by:
-       ;;   RealityEngine_CPP e2e_ai_trigger_dispatch            (C++ exec)
-       (format t "~&[parity] LSP walked corpus: machines=~a sequences=~a outputs=~a envelopes=~a (CPP target: 1058/5126/4251/4251)~%"
+       (format t "~&[parity] LSP walked corpus: machines=~a sequences=~a outputs=~a envelopes=~a~%"
                machines sequences outputs envelopes)
-       (assert-equal 1058  machines  "AiTriggerDispatch parity — machinesWithTriggers != 1058 (CPP value)")
-       (assert-equal 5126 sequences "AiTriggerDispatch parity — inputSequencesRun  != 5126 (CPP value)")
-       (assert-equal 4251 outputs   "AiTriggerDispatch parity — outputsProduced    != 4251 (CPP value)")
-       (assert-equal 4251 envelopes "AiTriggerDispatch parity — envelopesResolved  != 4251 (CPP value)"))
+       (let ((inventory (corpus-trigger-inventory +corpus-machines-dir+)))
+         (assert-true inventory "the corpus validator scripts/trigger_dispatch_inventory.py did not run")
+         (when inventory
+           (assert-equal (reality-engine-lsp::jnumber inventory "machinesWithTriggers" -1) machines
+                         "AiTriggerDispatch — machines with triggers walked != the corpus's declaration")
+           (assert-equal (reality-engine-lsp::jnumber inventory "inputSequences" -1) sequences
+                         "AiTriggerDispatch — input sequences walked != the corpus's declaration")))
+       (assert-true (plusp envelopes) "AiTriggerDispatch — the walk resolved no envelope")
+       (setf *re-walk-counts* (list machines sequences outputs envelopes)))
 
      ;; PE dispatch parity — same corpus and counts, but exercised through the
      ;; PE-owned dispatch ledger path that records async bridge envelopes after
@@ -3537,14 +3751,14 @@ comparator names, and what a load does with any other\"."
          (format *error-output* "~&[parity] PE dispatch failures (first 10):~%")
          (dolist (f (subseq failures 0 (min 10 (length failures))))
            (format *error-output* "  - ~a~%" f)))
-       (format t "~&[parity] LSP PE dispatch corpus: machines=~a sequences=~a outputs=~a records=~a (CPP target: 1058/5126/4251/4251)~%"
+       (format t "~&[parity] LSP PE dispatch corpus: machines=~a sequences=~a outputs=~a records=~a~%"
                machines sequences outputs records)
        (assert-equal nil failures "PE dispatch parity — corpus walk must produce no failures")
-       (assert-equal 1058  machines  "PE dispatch parity — machinesWithTriggers != 1058 (CPP value)")
-       (assert-equal 5126 sequences "PE dispatch parity — inputSequencesRun  != 5126 (CPP value)")
-       (assert-equal 4251 outputs   "PE dispatch parity — outputsProduced    != 4251 (CPP value)")
-       (assert-equal 4251 records   "PE dispatch parity — ledger records      != 4251 (CPP envelopesResolved)")
-       (assert-equal 4251
+       ;; The PE path walks what the RE path walked, and records an envelope for
+       ;; each one the RE path resolved; the ledger and its counter agree.
+       (assert-equal *re-walk-counts* (list machines sequences outputs records)
+                     "PE dispatch parity — the PE path differs from the RE path (machines sequences outputs envelopes)")
+       (assert-equal records
                      (reality-engine-lsp::perception-state-envelopes-created pe-state)
                      "PE dispatch parity — envelopesCreated counter drifted"))
 

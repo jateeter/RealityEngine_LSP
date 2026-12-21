@@ -153,7 +153,7 @@ rebuild, three times per launch, the first time a runner comes up with a cold
   the same algorithm as RealityEngine_CPP `src/kline.cpp`: the tracker reads
   each committed step's sequence results and the machines' active events,
   never re-deriving the transition rule, and appends closed K-lines
-  (`re-kline/2`, SURFACE_SPEC "Windows" phase 1 and its "Readings that pin
+  (`re-kline/3`, SURFACE_SPEC "Windows" phase 1 and its "Readings that pin
   the rules", RealityEngine_CI#911) and `sustain-end` events to `<INSTANCE_KLINE_DIR>/<uuid>/`
   (default the clock dir's sibling `klines/`), fsynced before the completion
   is published, with `open.json` checkpointed. SHA-256 is libcrypto's
@@ -170,11 +170,22 @@ rebuild, three times per launch, the first time a runner comes up with a cold
   and the store, and each window rule, the same cases as C++ `tests/kline_tests.cpp`:
   the interest histogram, a dwell run, a loop with re-entry into an initial event,
   an `entry` after capture starts mid-drive (`kline-set-baseline`, also called after
-  a restore), `windowed` and its continuation, an RS1 -> RS2 chain with `fed-back`
-  and `feedback`, a self-feeding run, CES disjointness, and flow windows (a `quiescent`
+  a restore), `windowed` and its continuation, splices (RealityEngine_CI#1103: RS1 -> RS2
+  and back, each a new `kind: "splice"` record naming the machine change, between
+  two CESs of one machine and across domains; nothing closes `fed-back`), a self-feeding run, CES disjointness, and flow windows (a `quiescent`
   flow K-line with and without an episode, a `windowed` one and its continuation). The loader signals
   `ces-not-disjoint` for a machine whose CESs are not disjoint: boot skips it, and
   the POST routes answer 422.
+- Latched and single-shot outputs (SURFACE_SPEC 1.6.3, RealityEngine_CI#1028
+  part 2), the port of C++ `apply_output_latches`, in `src/reality-service.lisp`:
+  `machine-output-latched-p` reads `latchedOutput` from the declared machine
+  (event, CES, machine; default single-shot); `apply-output-latches` keeps
+  `held-outputs`, adds a `hold` merge entry for a region a machine does not
+  present into when it holds a latched cell, and commits `-1` into its unlatched
+  cells when no entry writes them. `resolve-cell` reads `-1` as abstaining; the
+  RE's ISRE and `assemble-perception-vector` read it as `0`; trigger dispatch,
+  coverage, packing, K-line ops and snapshot contributions skip hold entries.
+  Reset and restore clear the held cells. `test-latched-and-single-shot-outputs`.
 - The PE half (`src/isre.lisp`) records one `re-isre-composition/1` per
   completed push into `<INSTANCE_ISRE_DIR>/<pe_uuid>/` (the K-line store's
   format, keyed by the RE's commit), as RealityEngine_CPP `src/isre.cpp` does:

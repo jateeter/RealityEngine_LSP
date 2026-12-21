@@ -23,6 +23,10 @@
   isre-history osre-history
   include-perceptual-space-p vector-store sequences qdrant-url collection-name started-at
   event-bus-subscriptions latched-event-bits step-count mapping-version
+  ;; Output cells each machine has presented since the last reset, keyed by
+  ;; (machineId . region offset) (SURFACE_SPEC "Latched and single-shot
+  ;; outputs", 1.6.3): (machineName transformation length values latched).
+  held-outputs
   ;; CES coverage counters — mirror the canonical CesCoverageRegistry and
   ;; RealityEngine_CPP/CesCoverageRegistry so the same Prometheus scrape
   ;; config covers all three runtimes.  Keyed by tab-joined identifiers.
@@ -610,6 +614,15 @@ trip never holds up a step (#900). Off is 503, and so is a store that cannot ans
                (after (map 'list (lambda (e) (list (jstring e "machine" "") (jstring e "sequence" "") (jstring e "event" "")
                                                     (eq (jget e "justMatched") t)))
                            (jget kl "activeAfter"))))
+          ;; A restore clears the held output cells of the machines it restores,
+          ;; as it clears their active lists (SURFACE_SPEC 1.6.3).
+          (let ((held (reality-state-held-outputs state)))
+            (when held
+              (dolist (name scope)
+                (let ((m (gethash name by-name)))
+                  (when m
+                    (loop for key in (loop for k being the hash-keys of held collect k)
+                          when (string= (car key) (machine-id m)) do (remhash key held)))))))
           ;; Each scoped machine's events take exactly the listed state; restored
           ;; events start a fresh predecessor chain (a snapshot carries none).
           (dolist (name scope)
@@ -1323,6 +1336,7 @@ same state — an engine with nothing loaded requires nothing."
         (reality-state-isre-history state) nil
         (reality-state-osre-history state) nil
         (reality-state-latched-event-bits state) (make-hash-table :test #'equal)
+        (reality-state-held-outputs state) nil
         (reality-state-step-count state) 0
         (reality-state-sim-current-step state) 0
         (reality-state-sim-running-p state) nil
@@ -2053,7 +2067,8 @@ runtime=runtime-tag so a single scrape target identifies the source runtime."
     out))
 
 (defun add-packed-merge-values (state merge-batch)
-  (dolist (operation merge-batch)
+  ;; A hold entry carries -1, which no packing encodes (1.6.3).
+  (dolist (operation (remove-if (lambda (op) (eq (jget op "hold") t)) merge-batch))
     (let* ((machine (gethash (jstring operation "machineId" "")
                              (reality-state-machines state)))
            (bits (if machine (machine-bits-per-element machine) 8))
@@ -2289,6 +2304,85 @@ of CESs that completed."
     (setf (jget out "%deprecatedFires") fires)
     out))
 
+;;; Latched and single-shot outputs (SURFACE_SPEC 1.6.3, RealityEngine_CI#1028
+;;; part 2), the port of C++ apply_output_latches.
+
+(defun machine-output-latched-p (machine sequence-id event-id)
+  "Whether the output a final event presents is latched: the event's
+latchedOutput, else its CES's, else the machine's, else single-shot."
+  (flet ((by-id (list id)
+           (find id (jarray-list list)
+                 :key (lambda (o) (and (hash-table-p o) (jget o "id"))) :test #'equal)))
+    (let* ((declared (machine-declared machine))
+           (seq (and (hash-table-p declared) (by-id (jget declared "sequences") sequence-id)))
+           (ev (and seq (by-id (jget seq "events") event-id))))
+      (loop for o in (list ev seq declared)
+            when (hash-table-p o)
+              do (multiple-value-bind (v present) (gethash "latchedOutput" o)
+                   (when present
+                     (cond ((eq v t) (return t))
+                           ((eq v +json-false+) (return nil)))))
+            finally (return nil)))))
+
+(defun note-latched (writes machine offset po)
+  "Record in WRITES which cells of MACHINE's region at OFFSET the pending output
+PO wrote, when the event that presented it is latched. The firing event is the
+last of its provenance."
+  (let* ((prov (pending-output-provenance po))
+         (event-id (or (car (last (if (listp prov) prov (coerce prov 'list)))) "")))
+    (when (machine-output-latched-p machine (pending-output-sequence-id po) event-id)
+      (let* ((key (cons (machine-id machine) offset))
+             (vals (coerce (pending-output-values po) 'list))
+             (cells (gethash key writes)))
+        (setf (gethash key writes)
+              (loop for i from 0 below (max (length cells) (length vals))
+                    collect (or (nth i cells)
+                                (and (< i (length vals)) (/= (nth i vals) -1)))))))))
+
+(defun apply-output-latches (state merge-batch writes)
+  "Record this step's presentations, append the hold entries, and return
+(values MERGE-BATCH DONT-CARE): DONT-CARE is the unlatched cells to commit -1
+where no entry writes them."
+  (let ((held (or (reality-state-held-outputs state)
+                  (setf (reality-state-held-outputs state) (make-hash-table :test #'equal))))
+        (presented (make-hash-table :test #'equal))
+        (dont-care nil))
+    (dolist (op merge-batch)
+      (let* ((region (jget op "region"))
+             (key (cons (jstring op "machineId" "") (round (jnumber region "offset" 0))))
+             (vals (numbers-from-json (jget op "values")))
+             (lw (gethash key writes)))
+        (setf (gethash key presented) t
+              (gethash key held)
+              (list (jstring op "machineName" "") (jget op "outputMergeTransformation")
+                    (round (jnumber region "length" 0)) vals
+                    (loop for v in vals for i from 0
+                          collect (and (/= v -1) (nth i lw) t))))))
+    (dolist (key (sort (loop for k being the hash-keys of held collect k)
+                       (lambda (a b) (or (string< (car a) (car b))
+                                         (and (string= (car a) (car b)) (< (cdr a) (cdr b)))))))
+      (cond
+        ((not (gethash (car key) (reality-state-machines state))) (remhash key held))
+        ((gethash key presented))
+        (t
+         (destructuring-bind (name transformation length vals latched) (gethash key held)
+           (let ((new (loop for v in vals for l in latched collect (if l v -1.0d0))))
+             (setf (gethash key held) (list name transformation length new latched))
+             (if (some #'identity latched)
+                 (push (obj "region" (obj "offset" (cdr key) "length" length)
+                            "machineId" (car key)
+                            "machineName" name
+                            "outputMergeTransformation" transformation
+                            "sequenceIds" (vectorize nil)
+                            "values" (vectorize new)
+                            "provenance" (vectorize nil)
+                            "klines" (vectorize nil)
+                            "hold" t)
+                       merge-batch)
+                 (loop for i from 0 below (length new)
+                       do (push (+ (cdr key) i) dont-care))))))))
+    (values merge-batch dont-care)))
+
 (defun bus-merge-operation-json (machine bus pending-outputs)
   "The merge entry of MACHINE's CESs bound to BUS: their outputs folded under
 `or` onto the bus's output region (SURFACE_SPEC \"Re-deployment\", #972)."
@@ -2514,6 +2608,12 @@ always treated presence as activation; this runtime is the one that differed."
         (when (< i limit)
           (fill space 0.0d0 :start i)))))
   (apply-latched-event-bits state)
+  ;; A -1 the previous commit left is a don't-care output cell, never an
+  ;; input: the ISRE reads it as 0 (SURFACE_SPEC 1.6.2, 1.6.3).
+  (let ((space (reality-state-perceptual-space state)))
+    (dotimes (i (length space))
+      (when (= (aref space i) -1)
+        (setf (aref space i) 0.0d0))))
   ;; ISRE(n) observation point. This is the input space reality event the corpus
   ;; is about to be presented with: every extract-region below reads exactly this
   ;; state, so capturing it here — after the latched bits are re-applied and
@@ -2535,7 +2635,11 @@ always treated presence as activation; this runtime is the one that differed."
         ;; compositions and the unfiltered batch, before a selective reply
         ;; shadows MERGE-BATCH.
         (kline-composed nil)
-        (kline-ops nil))
+        (kline-ops nil)
+        ;; Per (machineId . offset), the cells a latched final event wrote, and
+        ;; the unlatched cells to commit -1 (SURFACE_SPEC 1.6.3).
+        (latched-writes (make-hash-table :test #'equal))
+        (dont-care nil))
     ;; Composition, in parallel (RealityEngine_CI#375). Every machine composes
     ;; its Reality Event from ISRE(n) at once, through lparallel; `pmap` is the
     ;; join, so nothing below runs until every composer has completed. Only then
@@ -2678,15 +2782,22 @@ always treated presence as activation; this runtime is the one that differed."
            ;; (SURFACE_SPEC "Re-deployment", #972).
            (dolist (cell (transition-result-bus-outputs result))
              (let ((op (bus-merge-operation-json machine (car cell) (cdr cell))))
-               (when op (push op merge-batch))))
+               (when op
+                 (dolist (po (cdr cell))
+                   (note-latched latched-writes machine (jnumber (jget op "region") "offset" 0) po))
+                 (push op merge-batch))))
            (let ((pending (transition-result-pending-outputs result))
                  (merged (transition-result-merged-output result)))
              (when pending
                (let ((contribution (machine-contribution-record machine pending)))
                  (push contribution contributions)
                  (when merged
+                   (dolist (po pending)
+                     (note-latched latched-writes machine (region-offset (mapping-output mapping)) po))
                    (push (merge-operation-json machine contribution pending merged)
                          merge-batch))))))))))
+    (multiple-value-setq (merge-batch dont-care)
+      (apply-output-latches state merge-batch latched-writes))
     (setf merge-batch (sorted-merge-operations merge-batch)
           ;; Sorted on the same key for the same reason: the bus dedups and
           ;; re-sorts its writes, so this cannot change the result, but a step
@@ -2697,9 +2808,11 @@ always treated presence as activation; this runtime is the one that differed."
     ;; so the bump order matches AI/CPP exactly.  `%deprecatedFires` is the
     ;; internal per-firing detail the counter needs and the wire must not see,
     ;; so it is stripped in the same pass that consumes it.
-    (setf kline-ops merge-batch)
+    ;; A hold entry asserts nothing (SURFACE_SPEC 1.6.3).
+    (setf kline-ops (remove-if (lambda (op) (eq (jget op "hold") t)) merge-batch))
     (dolist (op merge-batch)
-      (record-merge-coverage state op)
+      (unless (eq (jget op "hold") t)
+        (record-merge-coverage state op))
       (remhash "%deprecatedFires" op))
     (when compact
       (add-packed-merge-values state merge-batch))
@@ -2759,6 +2872,13 @@ always treated presence as activation; this runtime is the one that differed."
                                 (list (cdr pair))))
             (unless (zerop (cdr pair))
               (push (obj "index" (car pair) "value" (cdr pair)) cells)))
+          ;; An unlatched cell no entry wrote at this step holds the don't-care
+          ;; (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+          (dolist (cell (sort (remove-duplicates dont-care) #'<))
+            (unless (or (gethash cell by-cell)
+                        (>= cell (length (reality-state-perceptual-space state))))
+              (setf (aref (reality-state-perceptual-space state) cell) -1.0d0)
+              (push (obj "index" cell "value" -1.0d0) cells)))
           (setf cells (apply-failsafe-on-commit state (reality-state-step-count state) cells))
           (setf osre (obj "stepNumber" (reality-state-step-count state)
                           "length" (length (reality-state-perceptual-space state))
@@ -4312,7 +4432,12 @@ when absent (matches C++ demo_machine_response, RealityEngine_LSP#243)."
                                                                                snapshot))
                                                                      (outputs (loop for r in results
                                                                                     for out = (transition-result-machine-output r)
-                                                                                    when out collect (output-vector-json out))))
+                                                                                    for merged = (transition-result-merged-output r)
+                                                                                    when out collect
+                                                                                      (let ((entry (output-vector-json out)))
+                                                                                        (setf (jget entry "mergedOutput")
+                                                                                              (if merged (vectorize merged) +json-null+))
+                                                                                        entry))))
                                                                 (let ((result (obj "inputEvent" (vectorize input)
                                                                                    "timestamp" (now-ms)
                                                                                    "outputs" (vectorize outputs))))
@@ -5043,8 +5168,7 @@ when absent (matches C++ demo_machine_response, RealityEngine_LSP#243)."
                                                              (kline-begin-if-pending (reality-state-klines state))
                                                              (kline-list (reality-state-klines state) (q "outcome") (q "machine")
                                                                          (q "sequence") since limit
-                                                                         :kind (q "kind") :open-reason (q "openReason")
-                                                                         :chain (q "chain"))))))))))
+                                                                         :kind (q "kind") :open-reason (q "openReason"))))))))))
      ;; The Lamport clock (#296): instance UUID, Lamport value, newest step.
      (make-route "GET" "/api/engine/clock" (lambda (_ body query)
                                              (declare (ignore _ body query))

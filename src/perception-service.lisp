@@ -1380,6 +1380,8 @@ dispatch_triggers and TS Dispatcher.onStep: drop ops without governance
     (let ((records nil))
       (dolist (operation (jarray-list (or (jget step "mergeBatch") (arr))))
         (cond
+          ;; A hold entry asserts nothing, so it dispatches nothing (1.6.3).
+          ((eq (jget operation "hold") t))
           ((not (jobject-p (jget operation "governance")))
            (incf (perception-state-dropped-no-governance state)))
           (t
@@ -3874,7 +3876,7 @@ frames still open are followed to their close after the starter is switched off.
                              (starter-delegate "opened" fk (jget o "id") n oracle machine sequence))
                            (let* ((kline (obj "id" (jget o "id") "instance" instance
                                               "focal" (obj "machine" machine "machineId" (starter-machine-id st machine) "sequence" sequence)
-                                              "open" open "chain" (jget o "chain") "continues" (jget o "continues") "fedBy" (jget o "fedBy")))
+                                              "open" open "continues" (jget o "continues")))
                                   (f (starter-lifecycle :post "/klines/frames" (obj "key" fk "kline" kline "corpus" (jget step "corpus")) key)))
                              (bt:with-lock-held ((starter-lock st))
                                (if (jstring f "frameId" nil)
