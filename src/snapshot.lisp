@@ -12,7 +12,7 @@
 
 ;;; A step's clock is the instance that committed it and its lamport
 ;;; (RealityEngine_CI#904).
-(defstruct (snap-step (:conc-name sst-)) step instance lamport isre osre ops after)
+(defstruct (snap-step (:conc-name sst-)) step instance lamport isre osre ops after held)
 
 ;;; RESTORED is what a restore re-established, (kline . arbitration), until the
 ;;; next step (#904): a capture returns it, so restore then capture is an
@@ -26,7 +26,7 @@
     (maphash (lambda (_ m) (declare (ignore _)) (setf out (append (machine-actives m) out))) machines)
     out))
 
-(defun snapshot-retain (ret step instance lamport isre osre merge-batch machines limit)
+(defun snapshot-retain (ret step instance lamport isre osre merge-batch machines limit &key held)
   (setf (sret-restored ret) nil)
   (unless (or (sret-steps ret) (sret-base-set ret))
     ;; The reset hook runs before the machines reset, so the base is taken at the
@@ -42,7 +42,8 @@
                                                            (make-region-from-json (jget op "region"))
                                                            (coerce (or (jget op "values") #()) 'list)))
                                                    merge-batch)
-                                      :after (snapshot-all-actives machines)))))
+                                      :after (snapshot-all-actives machines)
+                                      :held held))))
   (loop while (> (length (sret-steps ret)) (max 1 limit))
         do (setf (sret-base ret) (sst-after (first (sret-steps ret)))
                  (sret-steps ret) (rest (sret-steps ret)))))
@@ -180,11 +181,28 @@ its scope and span or leaves them out."
                                            "activeBefore" (actives-json (in-scope before))
                                            "pairs" (vectorize pairs)
                                            "activeAfter" (actives-json (in-scope (sst-after (snapshot-at ret to))))
+                                           "heldAfter" (held-json (in-scope (sst-held (snapshot-at ret to))))
                                            "sharedCells" (vectorize (sort shared #'<)))
                               arbitration
                               :fingerprint fingerprint :machine-count machine-count :controls controls
                               :machine-controls machine-controls :overrides overrides)))
               (values body 200 nil))))))))
+
+;; `heldAfter` (#1108): one entry per held region, ordered by (machine bytes,
+;; region offset), each {machine, region, latched: [[cell, value], ...]}.
+(defun held-json (held)
+  (vectorize
+   (mapcar (lambda (h)
+             (destructuring-bind (name offset length latched) h
+               (obj "machine" name
+                    "region" (obj "offset" offset "length" length)
+                    "latched" (vectorize (mapcar (lambda (p) (vectorize p))
+                                                 (sort (copy-list latched) #'< :key #'first))))))
+           (sort (copy-list held)
+                 (lambda (a b)
+                   (if (string= (first a) (first b))
+                       (< (second a) (second b))
+                       (octets< (first a) (first b))))))))
 
 ;;; ── A snapshot's state, and nearest (SURFACE_SPEC "Nearest", #900) ─────────
 
