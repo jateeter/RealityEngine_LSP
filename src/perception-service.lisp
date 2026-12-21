@@ -3749,7 +3749,7 @@ frames still open are followed to their close after the starter is switched off.
                              (starter-delegate "opened" fk (jget o "id") n oracle machine sequence))
                            (let* ((kline (obj "id" (jget o "id") "instance" instance
                                               "focal" (obj "machine" machine "machineId" (starter-machine-id st machine) "sequence" sequence)
-                                              "open" open "chain" (jget o "chain") "continues" (jget o "continues") "fedBy" (jget o "fedBy")))
+                                              "open" open "continues" (jget o "continues")))
                                   (f (starter-lifecycle :post "/klines/frames" (obj "key" fk "kline" kline "corpus" (jget step "corpus")) key)))
                              (bt:with-lock-held ((starter-lock st))
                                (if (jstring f "frameId" nil)

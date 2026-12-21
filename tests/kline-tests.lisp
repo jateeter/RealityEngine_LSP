@@ -45,7 +45,8 @@
 
 (defun kline-find (records machine outcome open-step)
   (find-if (lambda (r)
-             (and (string= (reality-engine-lsp::jstring (reality-engine-lsp::jget r "focal") "machine" "") machine)
+             (and (string/= (reality-engine-lsp::jstring r "kind" "") "splice")
+                  (string= (reality-engine-lsp::jstring (reality-engine-lsp::jget r "focal") "machine" "") machine)
                   (string= (reality-engine-lsp::jstring r "outcome" "") outcome)
                   (= (reality-engine-lsp::jnumber (reality-engine-lsp::jget r "open") "step" -1) open-step)))
            records))
@@ -60,14 +61,29 @@
        (reality-engine-lsp::jget record "path")))
 
 (defun kl-ev (id values initial next &optional out)
-  (format nil "{\"id\":\"~a\",\"elements\":[~{{\"value\":~a,\"threshold\":0.5}~^,~}],\"isInitial\":~a~a~a}"
-          id values (if initial "true" "false")
+  ;; A don't-care is a bare {"value":-1}: a threshold beside it is refused.
+  (format nil "{\"id\":\"~a\",\"elements\":[~{~a~^,~}],\"isInitial\":~a~a~a}"
+          id (mapcar (lambda (v) (if (eql v -1) "{\"value\":-1}" (format nil "{\"value\":~a,\"threshold\":0.5}" v))) values) (if initial "true" "false")
           (if next (format nil ",\"nextEventIds\":[~{\"~a\"~^,~}]" next) "")
           (if out (format nil ",\"outputEvents\":[{\"id\":\"~a-out\",\"vector\":[~{~a~^,~}]}]" id out) "")))
 
 (defun kl-machine (name in in-len out out-len seq events)
   (format nil "{\"version\":\"1.0.0\",\"machine\":{\"name\":\"~a\",\"description\":\"kline test\",\"arbiterRule\":\"PASSTHROUGH\",\"matchAlgorithm\":\"gte\",\"perceptualMapping\":{\"input\":{\"offset\":~d,\"length\":~d},\"output\":{\"offset\":~d,\"length\":~d}},\"sequences\":[{\"id\":\"~a\",\"name\":\"~a\",\"events\":[~{~a~^,~}]}]}}"
           name in in-len out out-len seq seq events))
+
+(defun kline-find-splice (records from into)
+  "The splice from K-line FROM into K-line INTO (SURFACE_SPEC \"Splices\")."
+  (find-if (lambda (r)
+             (and (string= (reality-engine-lsp::jstring r "kind" "") "splice")
+                  (string= (kl-get r "splice" "from" "kline") from)
+                  (string= (kl-get r "splice" "into" "kline") into)))
+           records))
+
+(defun kl-with-domain (json domain)
+  (let* ((at "\"description\":\"kline test\",") (i (search at json)))
+    (concatenate 'string (subseq json 0 (+ i (length at)))
+                 (format nil "\"metadata\":{\"domain\":\"~a\"}," domain)
+                 (subseq json (+ i (length at))))))
 
 (defun kline-find-reason (records machine reason open-step)
   (find-if (lambda (r)
@@ -150,15 +166,15 @@
       (when (and older younger)
         (assert-equal (reality-engine-lsp::jstring older "id" "") (reality-engine-lsp::jstring younger "subsumedBy" "")
                       "subsumedBy names the older"))))
-  ;; re-kline/2: kind, opening, chain, window, interest
+  ;; re-kline/3: kind, opening, window, interest
   (let ((st (kline-state (list *kline-linear*))))
     (kline-step st '((0 . 1)))
     (kline-step st '((1 . 1)))
     (kline-step st '((0 . 1) (1 . 1)))
     (let ((c (kline-find (kline-records st) "Linear" "completed" 0)))
-      (assert-equal "re-kline/2" (kl-get c "format") "records are re-kline/2")
+      (assert-equal "re-kline/3" (kl-get c "format") "records are re-kline/3")
       (assert-equal "departure" (kl-get c "open" "reason") "an episode that departed")
-      (assert-equal (kl-get c "id") (kl-get c "chain") "a root of its own chain")
+      (assert-true (not (nth-value 1 (gethash "chain" c))) "no chain (RealityEngine_CI#1103)")
       (assert-equal 256 (kl-get c "window" "maxSpan") "the default window")
       (assert-equal "null" (kl-jcs (kl-get c "interest" "rest")) "no step before it: the zero pair")
       (assert-equal "[[1,2],[2,1]]" (kl-jcs (kl-get c "interest" "isre")) "ISRE deviations 1, 1, 2")
@@ -223,53 +239,97 @@
       (assert-true c "a continuation opens at step 3")
       (assert-equal "completed" (kl-get c "outcome") "and completes the path")
       (assert-equal (kl-get w "id") (kl-get c "continues") "continues names it")
-      (assert-equal (kl-get w "chain") (kl-get c "chain") "and keeps its chain")
       (assert-equal (kl-jcs (kl-get w "activeAfter")) (kl-jcs (kl-get c "activeBefore")) "contiguous")
       (assert-equal 100 (kl-get c "window" "maxSpan") "the continuation opened under the changed window")
       (assert-equal 2 (kl-get c "interest" "rest") "its rest is the predecessor's close step")))
-  ;; chains: RS1 feeds RS2; RS2 feeds back into RS1
+  ;; splices: RS1 into RS2, and RS2 back into RS1 (RealityEngine_CI#1103)
   (let ((st (kline-state (list (kl-machine "RS1" 0 2 2 1 "rs1"
                                            (list (kl-ev "a" '(1 0) t '("b")) (kl-ev "b" '(1 0) nil '("b" "c") '(1))
                                                  (kl-ev "c" '(0 1) nil nil '(0))))
                                (kl-machine "RS2" 2 1 1 1 "rs2"
                                            (list (kl-ev "a2" '(1) t '("b2")) (kl-ev "b2" '(1) nil nil '(1))))))))
-    (kline-step st '((0 . 1)))
-    (kline-step st '((0 . 1)))
-    (kline-step st '((0 . 1) (2 . 1)))
-    (kline-step st '((0 . 1) (2 . 1)))
-    (kline-step st '((0 . 1) (2 . 1)))
-    (kline-step st '((0 . 1) (2 . 1)))
-    (kline-step st '((1 . 1)))
+    (kline-step st '((0 . 1)))            ; 0: RS1 departs (X)
+    (kline-step st '((0 . 1)))            ; 1: X's milestone b writes cell 2 = 1
+    (kline-step st '((0 . 1) (2 . 1)))    ; 2: RS2 departs on a2 (Y): X splices into Y
+    (kline-step st '((0 . 1) (2 . 1)))    ; 3: Y completes on b2, writing cell 1 = 1
+    (kline-step st '((1 . 1)))            ; 4: X's c reads cell 1: Y splices into X
     (let* ((recs (kline-records st))
-           (x (kline-find recs "RS1" "fed-back" 0))
-           (y (kline-find recs "RS2" "completed" 2))
-           (z (kline-find-reason recs "RS1" "feedback" 5)))
-      (assert-true x "RS1's member closes fed-back")
-      (assert-equal 4 (kl-get x "close" "step") "at step 4")
-      (assert-true y "RS2's member completes")
-      (assert-equal (kl-get x "id") (kl-get y "chain") "RS2's member joined RS1's chain")
-      (assert-equal (format nil "[\"~a\"]" (kl-get x "id")) (kl-jcs (kl-get y "fedBy")) "fed by RS1's member")
-      (assert-true z "a feedback K-line opens on RS1 at step 5")
-      ;; z holds b at step 5; b no longer stays Active by matching
-      ;; (RealityEngine_CI#1028), so the c at step 6 belongs to an earlier
-      ;; K-line's path and z is subsumed.
-      (assert-equal "subsumed" (kl-get z "outcome") "and is subsumed")
-      (assert-equal (kl-get x "id") (kl-get z "continues") "it carries RS1's member on")
-      (assert-equal (kl-get z "id") (kl-get z "chain") "and roots a new chain")
-      (assert-equal (format nil "[\"~a\"]" (kl-get y "id")) (kl-jcs (kl-get z "fedBy")) "fed by RS2's member"))
-    ;; Two RS2 K-lines assert at step 4: the one from step 2, still sustaining, and
-    ;; the one from step 3, completing. The feed is the newer, as on the other
-    ;; voters, so RS1's member from step 1 closes fed-back at step 5, and the c at
-    ;; step 6 completes a feedback K-line that carries it on (RealityEngine_CI#1028).
+           (x (kline-find recs "RS1" "completed" 0))
+           (y (kline-find recs "RS2" "completed" 2)))
+      (when (uiop:getenv "KLINE_DUMP") (dolist (r recs) (format *error-output* "~a~%" (kl-jcs r))))
+      (assert-true (and x (= 4 (kl-get x "close" "step"))) "RS1's K-line runs on and completes at step 4")
+      (assert-true (and y (= 3 (kl-get y "close" "step"))) "RS2's K-line completes at step 3")
+      (assert-true (notany (lambda (r) (equal (reality-engine-lsp::jstring r "outcome" "") "fed-back")) recs)
+                   "nothing closes fed-back")
+      (assert-true (notany (lambda (r) (equal (kl-get r "open" "reason") "feedback")) recs) "nothing opens on feedback")
+      (when (and x y)
+        (let ((xy (kline-find-splice recs (kl-get x "id") (kl-get y "id")))
+              (yx (kline-find-splice recs (kl-get y "id") (kl-get x "id"))))
+          (assert-true xy "X splices into Y")
+          (when xy
+            (assert-equal "re-kline/3" (kl-get xy "format") "a re-kline/3 splice record")
+            (assert-equal "completed" (kl-get xy "outcome") "with Y's outcome")
+            (assert-equal 2 (kl-get xy "splice" "step") "at step 2")
+            (assert-equal "[[2,1]]" (kl-jcs (kl-get xy "splice" "cells")) "on cell 2 = 1")
+            (assert-equal 0 (kl-get xy "open" "step") "it opens with X")
+            (assert-equal "splice" (kl-get xy "open" "reason") "for reason splice")
+            (assert-equal 3 (kl-get xy "close" "step") "and closes with Y")
+            (assert-equal '("a@0" "b@1" "a2@2" "b2@3") (kline-path xy) "X's path through step 1, then Y's")
+            (assert-equal "RS2" (kl-get xy "focal" "machine") "its focal is Y's")
+            (assert-equal "machine" (kl-get xy "splice" "change") "change is machine")
+            (assert-equal "RS1" (kl-get xy "splice" "from" "machine") "from RS1")
+            (assert-equal "rs1" (kl-get xy "splice" "from" "sequence") "from rs1")
+            (assert-equal "RS2" (kl-get xy "splice" "into" "machine") "into RS2")
+            (assert-equal "rs2" (kl-get xy "splice" "into" "sequence") "into rs2")
+            (assert-equal "null" (kl-jcs (kl-get xy "splice" "from" "domain")) "an undeclared domain")
+            (assert-equal "null" (kl-jcs (kl-get xy "splice" "into" "domain")) "on both sides"))
+          (assert-true yx "Y splices back into X: feedback is another splice")
+          (when yx
+            (assert-equal 4 (kl-get yx "splice" "step") "at step 4")
+            (assert-equal "[[1,1]]" (kl-jcs (kl-get yx "splice" "cells")) "on cell 1 = 1")
+            (assert-equal '("a2@2" "b2@3" "c@4") (kline-path yx) "Y's path, then X's c")
+            (assert-equal 2 (kl-get yx "open" "step") "it opens with Y")
+            (assert-equal 4 (kl-get yx "close" "step") "and closes with X"))
+          (assert-true (and (not (nth-value 1 (gethash "splice" x))) (not (nth-value 1 (gethash "splice" y)))
+                            (equal "a@0" (first (kline-path x))) (equal "c@4" (car (last (kline-path x)))))
+                       "X's and Y's own records carry no splice: the splices mutated neither")))))
+  ;; splices: the machine change at the splice point (owner, 2026-12-20)
+  (let ((st (kline-state
+             (list (format nil "{\"version\":\"1.0.0\",\"machine\":{\"name\":\"Two\",\"description\":\"kline test\",\"metadata\":{\"domain\":\"alpha\"},\"arbiterRule\":\"PASSTHROUGH\",\"matchAlgorithm\":\"gte\",\"perceptualMapping\":{\"input\":{\"offset\":10,\"length\":2},\"output\":{\"offset\":11,\"length\":1}},\"sequences\":[{\"id\":\"p\",\"name\":\"p\",\"events\":[~a,~a]},{\"id\":\"q\",\"name\":\"q\",\"events\":[~a,~a]}]}}"
+                           (kl-ev "p1" '(1 -1) t '("p2")) (kl-ev "p2" '(1 -1) nil nil '(1))
+                           (kl-ev "q1" '(-1 1) t '("q2")) (kl-ev "q2" '(-1 1) nil nil '(1)))))))
+    (kline-step st '((10 . 1)))
+    (kline-step st '((10 . 1)))
+    (kline-step st '((11 . 1)))
+    (kline-step st '((11 . 1)))
     (let* ((recs (kline-records st))
-           (x1 (kline-find recs "RS1" "fed-back" 1))
-           (z1 (kline-find-reason recs "RS1" "feedback" 6)))
-      (assert-true x1 "RS1's member from step 1 closes fed-back")
-      (when x1 (assert-equal 5 (kl-get x1 "close" "step") "at step 5"))
-      (assert-true z1 "a feedback K-line opens on RS1 at step 6")
-      (when (and x1 z1)
-        (assert-equal "completed" (kl-get z1 "outcome") "and completes")
-        (assert-equal (kl-get x1 "id") (kl-get z1 "continues") "carrying RS1's member from step 1 on"))))
+           (pk (kline-find recs "Two" "completed" 0))
+           (qk (kline-find recs "Two" "completed" 2))
+           (sp (and pk qk (kline-find-splice recs (kl-get pk "id") (kl-get qk "id")))))
+      (assert-true sp "a splice between two CESs of one machine")
+      (when sp
+        (assert-equal "sequence" (kl-get sp "splice" "change") "change is sequence")
+        (assert-equal "p" (kl-get sp "splice" "from" "sequence") "from Two/p")
+        (assert-equal "q" (kl-get sp "splice" "into" "sequence") "into Two/q")
+        (assert-equal "alpha" (kl-get sp "splice" "from" "domain") "in alpha")
+        (assert-equal "alpha" (kl-get sp "splice" "into" "domain") "both sides")
+        (assert-equal '("p1@0" "p2@1" "q1@2" "q2@3") (kline-path sp) "P's path, then Q's"))))
+  (let ((st (kline-state
+             (list (kl-with-domain (kl-machine "D1" 20 1 21 1 "d1" (list (kl-ev "d1a" '(1) t '("d1b")) (kl-ev "d1b" '(1) nil nil '(1)))) "alpha")
+                   (kl-with-domain (kl-machine "D2" 21 1 22 1 "d2" (list (kl-ev "d2a" '(1) t '("d2b")) (kl-ev "d2b" '(1) nil nil '(1)))) "beta")))))
+    (kline-step st '((20 . 1)))
+    (kline-step st '((20 . 1)))
+    (kline-step st '((21 . 1)))
+    (kline-step st '((21 . 1)))
+    (let* ((recs (kline-records st))
+           (a (kline-find recs "D1" "completed" 0))
+           (b (kline-find recs "D2" "completed" 2))
+           (sp (and a b (kline-find-splice recs (kl-get a "id") (kl-get b "id")))))
+      (assert-true sp "D1 splices into D2")
+      (when sp
+        (assert-equal "domain" (kl-get sp "splice" "change") "change is domain")
+        (assert-equal "alpha" (kl-get sp "splice" "from" "domain") "from alpha")
+        (assert-equal "beta" (kl-get sp "splice" "into" "domain") "into beta"))))
   ;; self-feed is one member, one run
   (let ((st (kline-state (list (kl-machine "Self" 0 2 1 1 "self"
                                            (list (kl-ev "s1" '(1 0) t '("s2")) (kl-ev "s2" '(1 1) nil '("s2" "s3") '(1))
@@ -281,7 +341,8 @@
     (kline-step st '())
     (let* ((recs (kline-records st)) (c (kline-find recs "Self" "completed" 0)))
       (assert-equal '("s1@0" "s2@1x3" "s3@4") (kline-path c) "the held s2 is one run of three")
-      (assert-equal "[]" (kl-jcs (kl-get c "fedBy")) "self-feed is no feed")
+      (assert-true (notany (lambda (r) (equal (reality-engine-lsp::jstring r "kind" "") "splice")) recs)
+                   "self-feed never splices")
       (assert-equal 1 (length recs) "and no other K-line")))
 
   ;; flow windows: quiescent, with and without an episode; windowed and its continuation
@@ -355,7 +416,7 @@
                       "closed interrupted, reason shutdown"))
       (let* ((bundle (reality-engine-lsp::kline-export tr nil 0 nil))
              (header (reality-engine-lsp::parse-json (subseq bundle 0 (position #\Newline bundle)))))
-        (assert-equal "re-kline-bundle/2" (kl-get header "format") "an export is a re-kline-bundle/2")
+        (assert-equal "re-kline-bundle/3" (kl-get header "format") "an export is a re-kline-bundle/3")
         (assert-equal 256 (kl-get header "controls" "klineMaxSpan") "its controls carry klineMaxSpan")))
     (uiop:delete-directory-tree (uiop:ensure-directory-pathname dir) :validate t))
   (let ((st (kline-state (list *kline-linear*))))
