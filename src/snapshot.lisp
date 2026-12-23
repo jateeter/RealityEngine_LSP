@@ -188,22 +188,7 @@ its scope and span or leaves them out."
                               :machine-controls machine-controls :overrides overrides)))
               (values body 200 nil))))))))
 
-;; `heldAfter` (#1108): one entry per held region, ordered by (machine bytes,
-;; region offset), each {machine, region, latched: [[cell, value], ...]}.
-(defun held-json (held)
-  (vectorize
-   (mapcar (lambda (h)
-             (destructuring-bind (name offset length latched) h
-               (obj "machine" name
-                    "region" (obj "offset" offset "length" length)
-                    "latched" (vectorize (mapcar (lambda (p) (vectorize p))
-                                                 (sort (copy-list latched) #'< :key #'first))))))
-           (sort (copy-list held)
-                 (lambda (a b)
-                   (if (string= (first a) (first b))
-                       (< (second a) (second b))
-                       (octets< (first a) (first b))))))))
-
+;; `held-json` is in kline.lisp: a K-line's heldBefore uses it too (#1134).
 ;;; ── A snapshot's state, and nearest (SURFACE_SPEC "Nearest", #900) ─────────
 
 (defun snapshot-state-of (body)

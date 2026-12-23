@@ -184,7 +184,7 @@ rebuild, three times per launch, the first time a runner comes up with a cold
   present into when it holds a latched cell, and commits `-1` into its unlatched
   cells when no entry writes them. `resolve-cell` reads `-1` as abstaining; the
   RE's ISRE and `assemble-perception-vector` read it as `0`; trigger dispatch,
-  coverage, packing, K-line ops and snapshot contributions skip hold entries.
+  coverage, packing, K-line ops and snapshot contributions skip hold entries. A K-line records the held regions before it opened (`heldBefore`, `re-kline/4`, `klt-held-at`; RealityEngine_CI#1134).
   Reset clears the held cells; a snapshot keeps them (`heldAfter`, `held-snapshot`)
   and a restore re-instantiates them (`restore-held`; SURFACE_SPEC 1.6.5,
   RealityEngine_CI#1108). A hold entry adds no `activeRegions` entry (#1108).

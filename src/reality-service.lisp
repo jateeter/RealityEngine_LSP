@@ -450,7 +450,8 @@ Every step reports it, whatever K-line capture says (RealityEngine_CI#972)."
       (handler-case
           (progn
             (kline-on-step tracker step commit composed merge-batch isre osre
-                           (reality-state-machines state) (reality-state-kline-fingerprint state)))
+                           (reality-state-machines state) (reality-state-kline-fingerprint state)
+                           (held-snapshot state)))
         (error (e) (kline-failed state e))))))
 (defun snapshot-store-op (actor fn)
   "FN of the snapshot store, answering (status body): on the actor for memory and
@@ -662,7 +663,7 @@ trip never holds up a step (#900). Off is 503, and so is a store that cannot ans
           (when (and (reality-state-klines state) (klt-capture (reality-state-klines state)))
             (handler-case (progn (kline-on-reset (reality-state-klines state))
                                  ;; The paths it restored in flight open `entry` K-lines.
-                                 (kline-set-baseline (reality-state-klines state) (reality-state-machines state)))
+                                 (kline-set-baseline (reality-state-klines state) (reality-state-machines state) (held-snapshot state)))
               (error (e) (kline-failed state e))))
           (list 200 (obj "digest" (jget snap "digest")
                          "step" (if corpus (truncate (jnumber (jget kl "span") "to" 0))
@@ -3631,7 +3632,7 @@ list differed by order alone."
                        (cond ((and (eq v t) (not (klt-capture tracker)))
                               (handler-case (progn (kline-start-capture tracker)
                                                    ;; Mid-drive: the paths in flight open `entry` K-lines.
-                                                   (kline-set-baseline tracker (reality-state-machines state)))
+                                                   (kline-set-baseline tracker (reality-state-machines state) (held-snapshot state)))
                                 (error (e) (kline-failed state e))))
                              ((eq v +json-false+) (setf (klt-capture tracker) nil)))
                        (current state)))))

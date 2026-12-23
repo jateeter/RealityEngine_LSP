@@ -140,6 +140,19 @@
     (let ((recs (kline-records st)))
       (assert-equal 2 (length recs) "the sustain did not open a third K-line")
       (assert-true (kline-find recs "One" "completed" 3) "the next opens after a step without a match")))
+  ;; heldBefore: the held output regions before the K-line opened (re-kline/4,
+  ;; RealityEngine_CI#1134), the case C++ tests/kline_tests.cpp covers.
+  (let ((st (kline-state (list (kline-machine-json "One" 2 12 "one" (list (kline-event-json "o0" '(1 1) t nil t)))))))
+    (kline-step st '((2 . 1) (3 . 1)))  ; 0: presents into [12,14), single-shot
+    (kline-step st '())                 ; 1: the region is held, its cells -1
+    (kline-step st '((2 . 1) (3 . 1)))  ; 2: a new K-line, opened over the held region
+    (let* ((recs (kline-records st))
+           (first-k (kline-find recs "One" "completed" 0))
+           (second-k (kline-find recs "One" "completed" 2)))
+      (assert-equal "[]" (kl-jcs (kl-get first-k "heldBefore")) "the first K-line opened over nothing held")
+      (assert-equal "[{\"latched\":[],\"machine\":\"One\",\"region\":{\"length\":2,\"offset\":12}}]"
+                    (kl-jcs (kl-get second-k "heldBefore"))
+                    "the second names One's held region, no cell latched")))
   ;; merge: the younger K-line is subsumed by the older. Two open K-lines pass
   ;; the same successor Active on one step: L1 on m0 m1 m1b, L2 on mY mZ. The
   ;; older claims m2; the younger's claim is refused and, holding nothing, it is
@@ -166,13 +179,13 @@
       (when (and older younger)
         (assert-equal (reality-engine-lsp::jstring older "id" "") (reality-engine-lsp::jstring younger "subsumedBy" "")
                       "subsumedBy names the older"))))
-  ;; re-kline/3: kind, opening, window, interest
+  ;; re-kline/4: kind, opening, window, interest
   (let ((st (kline-state (list *kline-linear*))))
     (kline-step st '((0 . 1)))
     (kline-step st '((1 . 1)))
     (kline-step st '((0 . 1) (1 . 1)))
     (let ((c (kline-find (kline-records st) "Linear" "completed" 0)))
-      (assert-equal "re-kline/3" (kl-get c "format") "records are re-kline/3")
+      (assert-equal "re-kline/4" (kl-get c "format") "records are re-kline/4")
       (assert-equal "departure" (kl-get c "open" "reason") "an episode that departed")
       (assert-true (not (nth-value 1 (gethash "chain" c))) "no chain (RealityEngine_CI#1103)")
       (assert-equal 256 (kl-get c "window" "maxSpan") "the default window")
@@ -267,7 +280,7 @@
               (yx (kline-find-splice recs (kl-get y "id") (kl-get x "id"))))
           (assert-true xy "X splices into Y")
           (when xy
-            (assert-equal "re-kline/3" (kl-get xy "format") "a re-kline/3 splice record")
+            (assert-equal "re-kline/4" (kl-get xy "format") "a re-kline/4 splice record")
             (assert-equal "completed" (kl-get xy "outcome") "with Y's outcome")
             (assert-equal 2 (kl-get xy "splice" "step") "at step 2")
             (assert-equal "[[2,1]]" (kl-jcs (kl-get xy "splice" "cells")) "on cell 2 = 1")
@@ -416,7 +429,7 @@
                       "closed interrupted, reason shutdown"))
       (let* ((bundle (reality-engine-lsp::kline-export tr nil 0 nil))
              (header (reality-engine-lsp::parse-json (subseq bundle 0 (position #\Newline bundle)))))
-        (assert-equal "re-kline-bundle/3" (kl-get header "format") "an export is a re-kline-bundle/3")
+        (assert-equal "re-kline-bundle/4" (kl-get header "format") "an export is a re-kline-bundle/4")
         (assert-equal 256 (kl-get header "controls" "klineMaxSpan") "its controls carry klineMaxSpan")))
     (uiop:delete-directory-tree (uiop:ensure-directory-pathname dir) :validate t))
   (let ((st (kline-state (list *kline-linear*))))
