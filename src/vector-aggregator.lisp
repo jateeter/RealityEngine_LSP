@@ -29,9 +29,10 @@
 (defun aggregate-machine-outputs (base-vector machine-results)
   "Merge gated machine CES output vectors from RE's machineResults into BASE-VECTOR.
    MACHINE-RESULTS is the machineResults hash-table from the SimulationStep response.
-   Returns the merged nextInputSpaceVector as a list of numbers."
+   Returns the merged nextInputSpaceVector as a fresh REALITY-VECTOR; BASE-VECTOR
+   is not modified."
   (unless (jobject-p machine-results)
-    (return-from aggregate-machine-outputs base-vector))
+    (return-from aggregate-machine-outputs (copy-seq (as-reality-vector base-vector))))
 
   ;; Collect (sort-key offset length vec) records where shouldOutput = t
   (let ((records nil))
@@ -75,8 +76,8 @@
     ;; Sort by machineName — deterministic and identical on every runtime.
     (setf records (sort records #'string< :key #'car))
 
-    ;; Use a simple-vector for O(1) random write access
-    (let* ((base-arr  (coerce base-vector 'simple-vector))
+    ;; A fresh copy, so the caller's Reality Vector is never written.
+    (let* ((base-arr  (copy-seq (as-reality-vector base-vector)))
            (dim       (length base-arr))
            ;; A cell covered by more than one gated contributor was ARBITRATED by
            ;; the Reality Engine, and BASE-VECTOR already carries that
@@ -105,11 +106,10 @@
       (dolist (rec records)
         (destructuring-bind (_ offset length vec) rec
           (declare (ignore _))
-          (let* ((vec-arr   (coerce vec 'simple-vector))
+          (let* ((vec-arr   (as-reality-vector vec))
                  (write-len (min (length vec-arr) length)))
             (dotimes (i write-len)
               (let ((pos (+ offset i)))
                 (when (and (< pos dim) (<= (aref writers pos) 1))
-                  (setf (svref base-arr pos) (svref vec-arr i))))))))
-      ;; Return as list — matches what update-from-perceptual-space expects
-      (coerce base-arr 'list))))
+                  (setf (aref base-arr pos) (aref vec-arr i))))))))
+      base-arr)))

@@ -337,7 +337,7 @@ and its machine never receives input."
                   (let ((grown (make-perceptual-buffer required-end)))
                     (when pv
                       (loop for i from 0 below (min (length pv) required-end)
-                            do (setf (aref grown i) (elt pv i))))
+                            do (setf (aref grown i) (aref pv i))))
                     grown))))
       (setf (perception-engine-dimension engine) required-end)
       (format *error-output*
@@ -802,13 +802,17 @@ at STEP + I * 0.1."
   "Adopt the RE's post-merge perceptual space.
 
 The RE grows to fit every loaded machine's mapping, so PS may be longer than
-our dimension — grow to match rather than truncating to it."
-  (ensure-perception-dimension engine (length ps)
-                               "perceptual space returned by the Reality Engine")
-  (let ((pv (perception-engine-persistent-vector engine))
-        (dim (perception-engine-dimension engine)))
-    (loop for i from 0 below dim do
-      (setf (aref pv i) (coerce (or (elt ps i) 0) 'double-float)))))
+our dimension — grow to match rather than truncating to it.  PS is a
+REALITY-VECTOR (any other sequence is converted once); cells past its end read
+as 0."
+  (let ((ps (as-reality-vector ps)))
+    (ensure-perception-dimension engine (length ps)
+                                 "perceptual space returned by the Reality Engine")
+    (let ((pv (perception-engine-persistent-vector engine))
+          (dim (perception-engine-dimension engine)))
+      (replace pv ps :end1 dim)
+      (when (< (length ps) dim)
+        (fill pv 0d0 :start (length ps) :end dim)))))
 
 (defun clamp-cell (value)
   "Coerce VALUE to a perceptual cell: double-float in [0,1]."
@@ -829,7 +833,7 @@ our dimension — grow to match rather than truncating to it."
          (folds '()))
     (when pv
       (loop for i from 0 below (min dimension (length pv))
-            do (setf (aref assembled i) (elt pv i))))
+            do (setf (aref assembled i) (aref pv i))))
     ;; Canonical order, not hash order. Two machines may declare the same input
     ;; region — AGX032 and AGX054 both map [228:232] — and a source owns its
     ;; region, so where regions overlap the last writer wins. Iterating the
@@ -894,12 +898,12 @@ our dimension — grow to match rather than truncating to it."
     ;; A don't-care OSRE cell abstains: the source's value stands (1.6.3).
     (maphash (lambda (cell entry)
                (when (and (>= cell 0) (< cell dimension) (= 1 (sbit source-wrote cell)) pv (< cell (length pv))
-                          (/= (elt pv cell) -1))
+                          (/= (aref pv cell) -1))
                  (multiple-value-bind (resolved record)
                      (fold-source-osre cell (svref writer cell) (aref assembled cell)
                                        (if (consp entry) (car entry) "")
                                        (if (consp entry) (cdr entry) entry)
-                                       (elt pv cell))
+                                       (aref pv cell))
                    (setf (aref assembled cell) (clamp-cell resolved))
                    (push record folds))))
              (perception-engine-osre-fold engine))

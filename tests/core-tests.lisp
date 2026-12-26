@@ -1395,6 +1395,37 @@ declared operator over [0..1] (ARBITER_CONTRACT.md section 4.4b)."
                    "reset clears the fold")))
   t)
 
+;; The Reality Vector (RealityEngine_CI#1167): the perceptual space the RE
+;; returns is a simple double-float array indexed directly, through the
+;; aggregator, the clone fold and adoption, never a list walked with ELT.
+(defun reality-vector-tests ()
+  (let ((rv (reality-engine-lsp::reality-vector-from-json
+             (reality-engine-lsp::arr 0 1 0.5d0 -1 (reality-engine-lsp::obj "value" 1) "x"))))
+    (assert-true (typep rv 'reality-engine-lsp::reality-vector) "decoded as a typed array")
+    (assert-equal '(0d0 1d0 0.5d0 -1d0 1d0 0d0) (coerce rv 'list)
+                  "numbers, an object's value, and 0 for anything else, as NUMBERS-FROM-JSON")
+    (assert-equal 0 (length (reality-engine-lsp::reality-vector-from-json nil)) "absent is empty")
+    (let* ((results (reality-engine-lsp::obj
+                     "m1" (reality-engine-lsp::obj
+                           "machineName" "M1"
+                           "transitionResult" (reality-engine-lsp::obj
+                                               "arbiterMetadata" (reality-engine-lsp::obj "shouldOutput" t))
+                           "outputRegion" (reality-engine-lsp::obj "offset" 1 "length" 2)
+                           "mergedOutputVector" (reality-engine-lsp::arr 0 1))))
+           (merged (reality-engine-lsp::aggregate-machine-outputs rv results)))
+      (assert-true (typep merged 'reality-engine-lsp::reality-vector) "the aggregator returns one")
+      (assert-equal '(0d0 0d0 1d0 -1d0 1d0 0d0) (coerce merged 'list) "the gated output is merged")
+      (assert-equal 1d0 (aref rv 1) "the RE's vector is not written")
+      (assert-true (typep (reality-engine-lsp::pe-clone-fold merged nil) 'reality-engine-lsp::reality-vector)
+                   "the clone fold returns one")
+      (let ((engine (reality-engine-lsp::make-perception-engine-state 4)))
+        (reality-engine-lsp::update-from-perceptual-space engine merged)
+        (assert-equal 6 (reality-engine-lsp::perception-engine-dimension engine) "adoption grows to fit")
+        (assert-equal '(0d0 0d0 1d0 -1d0 1d0 0d0)
+                      (coerce (reality-engine-lsp::perception-engine-persistent-vector engine) 'list)
+                      "adoption copies every cell"))))
+  t)
+
 ;; The fold on a declared cell (ARBITER_CONTRACT.md section 4.4b, amended
 ;; 2026-10-04, RealityEngine_CI#525): the arbitration registry's rule governs, so
 ;; under PRECEDENCE {acp:1, machine:3} a machine at 0 beats an agent at 1 -- the
@@ -4219,6 +4250,7 @@ comparator names, and what a load does with any other\"."
   (stt-incumbent-source-tests)
   (osre-fold-operator-tests)
   (fold-declared-rule-tests)
+  (reality-vector-tests)
   (auto-push-tests)
   (a2a-tests)
   (failsafe-vector-gov-r25-tests)
