@@ -3813,9 +3813,17 @@ frames still open are followed to their close after the starter is switched off.
         (when id (bt:with-lock-held ((starter-lock st)) (setf (gethash name (starter-machine-ids st)) id)))
         id)))
 
+(defun starter-lifecycle-timeout ()
+  "Dedicated lifecycle timeout for frame-starter HTTP calls (SURFACE_SPEC,
+RealityEngine_LSP#275): 120 s by default, matching the other voters without
+raising the global RE_HTTP_TOTAL_TIMEOUT_SECONDS default."
+  (max 1 (env-int "PE_FRAME_STARTER_TIMEOUT_SECONDS" 120)))
+
 (defun starter-lifecycle (method path body key)
   (http-request-json (concatenate 'string (starter-lifecycle-url) path)
-                     :method method :payload body :headers (list (cons "Authorization" (format nil "Bearer ~a" key)))))
+                     :method method :payload body
+                     :headers (list (cons "Authorization" (format nil "Bearer ~a" key)))
+                     :timeout (starter-lifecycle-timeout)))
 
 (defun starter-parse-select (value)
   "A frameSelect value, an array of {machine, sequence?}, as a list of

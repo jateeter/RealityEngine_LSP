@@ -244,15 +244,17 @@ patterns a device may reach without a client certificate."
 ;; straight through the handler-case (error ...) that every caller uses. It is
 ;; converted to a plain error here so callers keep working unchanged and a
 ;; stalled peer reads as an ordinary failed probe.
-(defmacro with-bounded-http ((url) &body body)
-  (let ((u (gensym "URL")))
-    `(let ((,u ,url))
-       (handler-case (sb-ext:with-timeout (http-total-timeout) ,@body)
+(defmacro with-bounded-http ((url &optional timeout) &body body)
+  (let ((u (gensym "URL"))
+        (total (gensym "TOTAL")))
+    `(let ((,u ,url)
+           (,total (or ,timeout (http-total-timeout))))
+       (handler-case (sb-ext:with-timeout ,total ,@body)
          (sb-ext:timeout ()
            (error "HTTP request to ~a timed out (connect ~a s, total ~a s)"
-                  ,u (http-connect-timeout) (http-total-timeout)))))))
+                  ,u (http-connect-timeout) ,total))))))
 
-(defun clocked-drakma (url drakma-args)
+(defun clocked-drakma (url drakma-args &key timeout)
   "DRAKMA:HTTP-REQUEST for URL with DRAKMA-ARGS, lane TLS or plain, bounded, the
 participant clock applied (#600): a call to an internal peer carries RE-Clock
 and its response's RE-Clock is received. Returns the body."
@@ -265,13 +267,14 @@ and its response's RE-Clock is received. Returns the body."
                              (loop for (key value) on drakma-args by #'cddr
                                    unless (eq key :additional-headers) append (list key value))))
                    drakma-args)))
-    (with-bounded-http (url)
+    (with-bounded-http (url timeout)
       (multiple-value-bind (body headers)
           (if (tls-lane-url-p url)
               (tls-lane-request url args)
               (multiple-value-bind (b status hs)
                   (apply #'drakma:http-request url
-                         (append args (list :close t :connection-timeout (http-connect-timeout))))
+                         (append args (list :close t
+                                            :connection-timeout (or timeout (http-connect-timeout)))))
                 (declare (ignore status))
                 (values b hs)))
         (when (and clocked *client-clock-receive*)
@@ -292,11 +295,11 @@ and its response's RE-Clock is received. Returns the body."
                                          :content (json-octets payload)
                                          :content-type "application/json")))))
 
-(defun http-request-json (url &key (method :get) payload headers)
+(defun http-request-json (url &key (method :get) payload headers timeout)
   (let ((args (list :method method)))
     (when payload
       (setf args (append args (list :content (json-octets payload)
                                     :content-type "application/json"))))
     (when headers
       (setf args (append args (list :additional-headers headers))))
-    (parse-json (drakma-body-string (clocked-drakma url args)))))
+    (parse-json (drakma-body-string (clocked-drakma url args :timeout timeout)))))
