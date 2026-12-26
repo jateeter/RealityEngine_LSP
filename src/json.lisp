@@ -267,6 +267,38 @@ out as a 22-character literal (RealityEngine_CI#91)."
              (jarray-list value)))
     (t nil)))
 
+;;; The Reality Vector: the perceptual space the RE returns on every push, which
+;;; the PE folds its machine outputs and clone fan-outs into and then adopts.
+;;; It is a simple double-float array indexed directly with AREF.  It used to be
+;;; the list NUMBERS-FROM-JSON returns, read cell by cell with ELT, which walks
+;;; the list from its head: adopting a 19,926-cell space cost O(n^2) and was 41%
+;;; of the PE's time per push at 1,002 machines (RealityEngine_CI#1167).
+
+(deftype reality-vector () '(simple-array double-float (*)))
+
+(defun reality-cell (item)
+  "One cell of a Reality Vector read from JSON: a number, or an object's
+\"value\", as NUMBERS-FROM-JSON reads it; anything else is 0."
+  (coerce (cond ((realp item) item)
+                ((jobject-p item) (let ((v (jnumber item "value" 0.0))) (if (realp v) v 0.0)))
+                (t 0.0))
+          'double-float))
+
+(defun reality-vector-from-json (value)
+  "VALUE, a JSON array of cells (see REALITY-CELL), as a REALITY-VECTOR."
+  (let* ((items (if (jarray-p value) (jarray-list value) '()))
+         (out (make-array (length items) :element-type 'double-float :initial-element 0d0)))
+    (loop for item in items for i of-type fixnum from 0
+          do (setf (aref out i) (reality-cell item)))
+    out))
+
+(defun as-reality-vector (cells)
+  "CELLS, any sequence of numbers (NIL reads as 0), as a REALITY-VECTOR.
+Returns CELLS itself when it already is one."
+  (if (typep cells 'reality-vector)
+      cells
+      (map 'reality-vector (lambda (x) (coerce (or x 0) 'double-float)) cells)))
+
 (defun object-values (object)
   (let (values)
     (when (hash-table-p* object)
