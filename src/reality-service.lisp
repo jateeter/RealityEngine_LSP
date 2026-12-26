@@ -4087,7 +4087,30 @@ when absent (matches C++ demo_machine_response, RealityEngine_LSP#243)."
            "inputVectorsLoaded" input-vector-count))))
 
 (defun reality-routes (actor)
-  (labels ((state-json (fn)
+  ;; The ACS vote's policy and key (SURFACE_SPEC 1.7.0, RealityEngine_CI#1175),
+  ;; read once, at the first vote: the instance UUID is the booted clock's.
+  (let ((acs-voter nil) (acs-voter-error nil) (acs-voter-loaded nil) (acs-voter-lock (bt:make-lock "acs-voter")))
+  (labels ((acs-voter ()
+             (bt:with-lock-held (acs-voter-lock)
+               (unless acs-voter-loaded
+                 (multiple-value-setq (acs-voter acs-voter-error)
+                   (acs-voter-from-env (actor-ask actor #'state-instance-uuid)))
+                 (setf acs-voter-loaded t))
+               (values acs-voter acs-voter-error)))
+           (acs-vote-response (body)
+             ;; A vote commits nothing: it never reaches the engine actor's state.
+             (dolist (k '("vector" "sparseVector" "domainVectors"))
+               (when (nth-value 1 (gethash k body))
+                 (return-from acs-vote-response
+                   (error-response (format nil "a vote (acsVote) carries no ~A" k) 400))))
+             (multiple-value-bind (voter why) (acs-voter)
+               (if (null voter)
+                   (error-response (format nil "this instance cannot vote: ~A" why) 503)
+                   (multiple-value-bind (verdict status message) (acs-vote voter (gethash "acsVote" body))
+                     (if verdict
+                         (json-response (obj "result" (obj "acsVerdict" verdict)))
+                         (error-response message status))))))
+           (state-json (fn)
              (json-response (actor-ask actor fn)))
            (clone-state-json (body fn)
              (let ((answer (actor-ask actor
@@ -4444,6 +4467,8 @@ when absent (matches C++ demo_machine_response, RealityEngine_LSP#243)."
                                                                   (clone-space-live (reality-state-clone-space state)))))))))
      (make-route "POST" "/api/engine/process" (lambda (_ body query)
                                                 (declare (ignore _ query))
+                                                (if (and (hash-table-p body) (nth-value 1 (gethash "acsVote" body)))
+                                                    (acs-vote-response body)
                                                 (state-json (lambda (state)
                                                               ;; Map across MACHINES, in parallel, over one atomic
                                                               ;; collection of the active Reality Event space
@@ -4494,7 +4519,7 @@ when absent (matches C++ demo_machine_response, RealityEngine_LSP#243)."
                                                                                    "timestamp" (now-ms)
                                                                                    "outputs" (vectorize outputs))))
                                                                   (record-engine-history state (obj "type" "engine-process" "result" result))
-                                                                  (obj "result" result)))))))
+                                                                  (obj "result" result))))))))
      ;; ── /api/engine/config — one pathway for every runtime control ─────
      ;;
      ;; SURFACE_SPEC.md, "/api/engine/config". The control's name, scope and
@@ -5394,7 +5419,7 @@ when absent (matches C++ demo_machine_response, RealityEngine_LSP#243)."
                                                                 (stamp-step-clock state step)
                                                                 (re-broadcast (obj "type" "step-result" "step" step))
                                                                 step)
-                                                              (obj "error" "Provide exactly one of: vector, sparseVector, domainVectors"))))))))))
+                                                              (obj "error" "Provide exactly one of: vector, sparseVector, domainVectors")))))))))))
 
 (defun start-reality-service (&key (port 5601) (machine-dir "../RealityEngine_Machines/machines") (dimension 7680))
   (let* ((state (make-reality-state-from-config :machine-dir machine-dir :dimension dimension))

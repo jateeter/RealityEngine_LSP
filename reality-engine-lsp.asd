@@ -48,6 +48,7 @@
                  (:file "isre")         ; ISRE composition, the PE half (CI#603)
                  (:file "snapshot")     ; runtime snapshots (CI#287)
                  (:file "a2a")          ; A2A Framework v0.1 (re-a2a-v0.1, CI#841/#928)
+                 (:file "acs-vote")     ; ACS vote on /api/engine/process (CI#1175)
                  (:file "reality-service")
                  (:file "vector-aggregator") ; PE machine output aggregator
                  (:file "perception-service")
@@ -70,7 +71,8 @@
                              (:file "kline-tests")
                              (:file "isre-tests")
                              (:file "snapshot-tests")
-                             (:file "a2a-tests"))))
+                             (:file "a2a-tests")
+                             (:file "acs-vote-tests"))))
   :perform (asdf:test-op (op c)
              (declare (ignore op c))
              (uiop:symbol-call '#:reality-engine-lsp.tests '#:run-tests)))
