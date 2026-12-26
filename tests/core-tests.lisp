@@ -4326,6 +4326,13 @@ comparator names, and what a load does with any other\"."
         (ignore-errors (reality-engine-lsp::stop-actor re-actor))
         (ignore-errors (reality-engine-lsp::stop-actor pe-actor)))))
 
+  ;; Frame starter lifecycle timeout is dedicated (120 s, RealityEngine_LSP#275)
+  ;; and leaves the global outbound HTTP timeout (10 s) untouched.
+  (assert-equal 120 (reality-engine-lsp::starter-lifecycle-timeout)
+                "frame starter lifecycle timeout defaults to 120 s")
+  (assert-equal 10 (reality-engine-lsp::http-total-timeout)
+                "global HTTP total timeout remains 10 s")
+
   ;; The cesgen oracle set — see tests/oracle-parity-tests.lisp. Runs last:
   ;; it walks the whole corpus and is by far the slowest check here.
   (oracle-parity-tests)
