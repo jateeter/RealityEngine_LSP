@@ -4253,6 +4253,7 @@ comparator names, and what a load does with any other\"."
   (reality-vector-tests)
   (auto-push-tests)
   (a2a-tests)
+  (acs-vote-tests)
   (failsafe-vector-gov-r25-tests)
 
   ;; #243: demo-machine-response returns (:error . msg) when absent and full payload when loaded.
