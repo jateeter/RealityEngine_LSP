@@ -1395,6 +1395,24 @@ declared operator over [0..1] (ARBITER_CONTRACT.md section 4.4b)."
                    "reset clears the fold")))
   t)
 
+;; Dispatch semantics read the manifest's bases once per push (RealityEngine_CI#1167):
+;; with *push-semantics-bases* bound, every record is joined from that table and
+;; the manifest is not re-resolved.
+(defun dispatch-semantics-bases-tests ()
+  (let ((bases (make-hash-table :test #'equal)))
+    (setf (gethash "M1" bases) "https://example.org/abox/m1")
+    (let* ((reality-engine-lsp::*push-semantics-bases* bases)
+           (sem (reality-engine-lsp::dispatch-semantics
+                 "M1" (reality-engine-lsp::obj "sequenceId" "s-1") '("s-1")))
+           (none (reality-engine-lsp::dispatch-semantics "not-in-manifest" nil '())))
+      (assert-equal "https://example.org/abox/m1#machine"
+                    (reality-engine-lsp::jget sem "machineIri") "joined from the push's bases")
+      (assert-equal "https://example.org/abox/m1#seq-s-1"
+                    (reality-engine-lsp::jget sem "sequenceIri") "sequence IRI from the same base")
+      (assert-true (eq reality-engine-lsp::+json-null+ (reality-engine-lsp::jget none "machineIri"))
+                   "a name the bases lack is not joined")))
+  t)
+
 ;; The Reality Vector (RealityEngine_CI#1167): the perceptual space the RE
 ;; returns is a simple double-float array indexed directly, through the
 ;; aggregator, the clone fold and adoption, never a list walked with ELT.
@@ -4251,6 +4269,7 @@ comparator names, and what a load does with any other\"."
   (osre-fold-operator-tests)
   (fold-declared-rule-tests)
   (reality-vector-tests)
+  (dispatch-semantics-bases-tests)
   (auto-push-tests)
   (a2a-tests)
   (failsafe-vector-gov-r25-tests)
