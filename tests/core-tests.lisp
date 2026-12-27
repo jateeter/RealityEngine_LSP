@@ -4367,6 +4367,28 @@ comparator names, and what a load does with any other\"."
 
   ;; The cesgen oracle set — see tests/oracle-parity-tests.lisp. Runs last:
   ;; it walks the whole corpus and is by far the slowest check here.
+  ;; Scoped retirement keeps foreign cached cells and fences a late RE reply.
+  (let* ((engine (reality-engine-lsp::make-perception-engine-state 8))
+         (source (reality-engine-lsp::source-from-json
+                  (reality-engine-lsp::obj "id" "owned" "sensorId" "owned" "name" "original"
+                    "type" "sensor" "origin" "mqtt" "ttlMs" 10
+                    "region" (reality-engine-lsp::obj "offset" 0 "length" 1)
+                    "lastUpdated" (- (reality-engine-lsp::now-ms) 1000) "lastValue" (vector 0.5d0))))
+         (expected (make-hash-table :test #'equal)))
+    (reality-engine-lsp::ensure-source-id engine source)
+    (setf (reality-engine-lsp::perception-engine-global-step engine) 37)
+    (reality-engine-lsp::update-from-perceptual-space engine #(0.5d0 0d0 0.75d0 0.375d0 0d0 0d0 0d0 0d0))
+    (let ((actual (reality-engine-lsp::source-json source)))
+      (dolist (key '("id" "sensorId" "name" "type" "origin" "ttlMs" "region" "lastUpdated" "lastValue"))
+        (setf (gethash key expected) (gethash key actual))))
+    (assert-true (reality-engine-lsp::reconcile-expired-source engine "owned" expected) "scoped retirement")
+    (reality-engine-lsp::update-from-perceptual-space engine #(0.5d0 0d0 0.75d0 0.375d0 0d0 0d0 0d0 0d0))
+    (let ((vector (reality-engine-lsp::assemble-perception-vector engine)))
+      (assert-true (= (aref vector 0) 0d0) "late reply remains fenced")
+      (assert-true (= (aref vector 2) 0.75d0) "foreign live cache preserved")
+      (assert-true (= (aref vector 3) 0.375d0) "foreign inactive cache preserved"))
+    (assert-equal 37 (reality-engine-lsp::perception-engine-global-step engine) "no global rewind"))
+
   (oracle-parity-tests)
 
   (format t "~&RealityEngine_LSP core tests passed.~%")
