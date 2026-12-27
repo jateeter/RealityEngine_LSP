@@ -4384,9 +4384,9 @@ comparator names, and what a load does with any other\"."
     (assert-true (reality-engine-lsp::reconcile-expired-source engine "owned" expected) "scoped retirement")
     (reality-engine-lsp::update-from-perceptual-space engine #(0.5d0 0d0 0.75d0 0.375d0 0d0 0d0 0d0 0d0))
     (let ((vector (reality-engine-lsp::assemble-perception-vector engine)))
-      (assert-true (= (aref vector 0) 0d0) "late reply remains fenced")
-      (assert-true (= (aref vector 2) 0.75d0) "foreign live cache preserved")
-      (assert-true (= (aref vector 3) 0.375d0) "foreign inactive cache preserved"))
+      (assert-true (= (elt vector 0) 0d0) "late reply remains fenced")
+      (assert-true (= (elt vector 2) 0.75d0) "foreign live cache preserved")
+      (assert-true (= (elt vector 3) 0.375d0) "foreign inactive cache preserved"))
     (assert-equal 37 (reality-engine-lsp::perception-engine-global-step engine) "no global rewind"))
 
   (oracle-parity-tests)
