@@ -3316,27 +3316,32 @@ running loop, starts one timer, and returns the interval it runs at."
                                                     (let ((source (ensure-source-id (perception-state-engine state)
                                                                                     (source-from-json body))))
                                                       (obj "source" (source-json source))))))))
-   (make-route "PATCH" "/api/sources/:id" (lambda (params body query)
-                                           (declare (ignore query))
-                                           (let ((result (actor-ask actor
-                                                                    (lambda (state)
-                                                                      (let* ((engine (perception-state-engine state))
-                                                                             (source (gethash (gethash "id" params)
-                                                                                              (perception-engine-sources engine))))
-                                                                        (when source
-                                                                          (when (jstring body "name" nil)
-                                                                            (setf (source-name source) (jstring body "name")))
-                                                                          ;; A PATCH is a registration path like any
-                                                                          ;; other and may not assert a sensor into
-                                                                          ;; activity it has not earned (#199). The
-                                                                          ;; conjunction in DERIVE-SENSOR-ACTIVITY also
-                                                                          ;; makes a requested NIL final, so a pause is
-                                                                          ;; honoured — activation is earned,
-                                                                          ;; deactivation is not (RealityEngine_CPP#43).
-                                                                          (when (not (eq (jget body "active" :missing) :missing))
-                                                                            (patch-source-activity source (jbool body "active" t)))
-                                                                          (source-json source)))))))
-                                             (if result (json-response (obj "source" result)) (error-response "Source not found" 404)))))
+   (make-route "PATCH" "/api/sources/:id"
+     (lambda (params body query)
+       (declare (ignore query))
+       (let ((result
+               (actor-ask actor
+                 (lambda (state)
+                   (let* ((engine (perception-state-engine state))
+                          (id (gethash "id" params))
+                          (source (gethash id (perception-engine-sources engine))))
+                     (when source
+                       (if (not (eq (jget body "reconcileExpired" :missing) :missing))
+                           (if (and (= (hash-table-count body) 1)
+                                    (reconcile-expired-source engine id (jget body "reconcileExpired")))
+                               (obj "source" (source-json source) "reconciliation"
+                                    (obj "version" 1 "scope" "SOURCE_REGION" "cacheFence" t "sensorWritesReplayed" 0))
+                               :reconciliation-conflict)
+                           (progn
+                             (when (jstring body "name" nil)
+                               (setf (source-name source) (jstring body "name")))
+                             (when (not (eq (jget body "active" :missing) :missing))
+                               (patch-source-activity source (jbool body "active" t)))
+                             (obj "source" (source-json source))))))))))
+         (cond ((eq result :reconciliation-conflict)
+                (error-response "Source reconciliation precondition failed" 409))
+               (result (json-response result))
+               (t (error-response "Source not found" 404))))))
    (make-route "POST" "/api/sources/bootstrap-from-machines" (lambda (_ body query)
                                                               (declare (ignore _ body query))
                                                               (text-response

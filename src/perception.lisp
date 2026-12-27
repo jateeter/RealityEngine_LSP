@@ -20,6 +20,7 @@
 (defstruct perception-engine
   dimension sources match-algorithm last-push auto-running-p auto-interval-ms
   persistent-vector global-step
+  (retired-source-cells (make-hash-table))
   ;; STT contention (section 4.4b): the contended cells of the last push
   ;; assembly, the transition it was recorded at, and per-source counters
   ;; (id -> (contended . suppressed)).
@@ -834,6 +835,12 @@ as 0."
     (when pv
       (loop for i from 0 below (min dimension (length pv))
             do (setf (aref assembled i) (aref pv i))))
+    (maphash (lambda (cell ignored)
+               (declare (ignore ignored))
+               (when (and (<= 0 cell) (< cell dimension)
+                          (not (gethash cell (perception-engine-osre-fold engine))))
+                 (setf (aref assembled cell) 0.0d0)))
+             (perception-engine-retired-source-cells engine))
     ;; Canonical order, not hash order. Two machines may declare the same input
     ;; region — AGX032 and AGX054 both map [228:232] — and a source owns its
     ;; region, so where regions overlap the last writer wins. Iterating the
@@ -938,3 +945,42 @@ wrote unless the fold kept OSRE; OSRE cells no source wrote are feedback."
        "lastPush" (or (perception-engine-last-push engine) +json-null+)
        "auto" (obj "running" (json-bool (perception-engine-auto-running-p engine))
                    "intervalMs" (perception-engine-auto-interval-ms engine))))
+
+
+(defun reconcile-expired-source (engine id expected)
+  "Called only inside the PE actor. No reset, ingress, cursor or history mutation."
+  (let* ((source (gethash id (perception-engine-sources engine)))
+         (fields '("id" "sensorId" "name" "type" "origin" "ttlMs" "region" "lastUpdated" "lastValue")))
+    (unless (and source (string= (source-kind source) "sensor")
+                 (hash-table-p expected) (= (hash-table-count expected) 9)
+                 (plusp (source-ttl-ms source)))
+      (return-from reconcile-expired-source nil))
+    (let* ((actual (source-json source))
+           (offset (region-offset (source-region source)))
+           (length (region-length (source-region source)))
+           (pv (perception-engine-persistent-vector engine))
+           (stamp (source-last-updated source)))
+      (unless (and (<= 0 offset) (plusp length) (<= (+ offset length) (length pv))
+                   (every (lambda (key)
+                            (and (nth-value 1 (gethash key expected))
+                                 (nth-value 1 (gethash key actual))
+                                 (string= (jcs (gethash key expected)) (jcs (gethash key actual))))) fields)
+                   (if stamp (and (<= 0 stamp) (> (- (now-ms) stamp) (source-ttl-ms source)))
+                       (zerop (length (source-last-value source)))))
+        (return-from reconcile-expired-source nil))
+      (maphash (lambda (other-id other)
+                 (when (and (not (string= other-id id))
+                            (or (and (string= (source-kind other) "sensor")
+                                     (equal (source-sensor-id other) (source-sensor-id source)))
+                                (and (< (region-offset (source-region other)) (+ offset length))
+                                     (< offset (+ (region-offset (source-region other)) (region-length (source-region other)))))))
+                   (return-from reconcile-expired-source nil)))
+               (perception-engine-sources engine))
+      (loop for cell from offset below (+ offset length)
+            when (gethash cell (perception-engine-osre-fold engine))
+              do (return-from reconcile-expired-source nil))
+      (loop for cell from offset below (+ offset length)
+            do (setf (aref pv cell) 0.0d0
+                     (gethash cell (perception-engine-retired-source-cells engine)) t))
+      (setf (source-active-p source) nil)
+      t)))
