@@ -15,6 +15,11 @@
 (defvar *semantic-dispatch-joined* 0)
 (defvar *semantic-audit-records* 0)
 (defvar *semantics-bases-cache* nil)   ; (mtime . hash-table)
+(defvar *push-semantics-bases* nil
+  "The manifest's bases, read once for the push being dispatched, or NIL.
+Bound by RECORD-DISPATCH-ENVELOPES-FROM-STEP so DISPATCH-SEMANTICS does not
+re-resolve the manifest (up to six PROBE-FILEs and a FILE-WRITE-DATE) once per
+dispatch record (RealityEngine_CI#1167).")
 
 (defun semantics-manifest-file ()
   "Resolve the corpus semantics manifest the same way the RE does."
@@ -72,7 +77,8 @@ actionCode}, fields null when absent. Same derivation in every runtime
 manifest entry for the machine's name; sequence from governance's sequenceId,
 else the sole contributing sequence. Also feeds semantic_dispatch_records_*,
 which were exported but never incremented."
-  (let* ((base (and machine-name (gethash machine-name (semantics-manifest-bases))))
+  (let* ((base (and machine-name
+                    (gethash machine-name (or *push-semantics-bases* (semantics-manifest-bases)))))
          (seq (let ((g (and governance (jstring governance "sequenceId" nil))))
                 (cond ((and g (> (length g) 0)) g)
                       ((= (length sequence-ids) 1) (first sequence-ids))
@@ -1377,7 +1383,8 @@ unaffected."
 dispatch_triggers and TS Dispatcher.onStep: drop ops without governance
 (droppedNoGovernance) or without dispatch binding (droppedNoDispatch)."
   (when (perception-state-triggers-enabled-p state)
-    (let ((records nil))
+    (let ((records nil)
+          (*push-semantics-bases* (semantics-manifest-bases)))
       (dolist (operation (jarray-list (or (jget step "mergeBatch") (arr))))
         (cond
           ;; A hold entry asserts nothing, so it dispatches nothing (1.6.3).
