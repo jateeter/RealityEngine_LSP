@@ -350,8 +350,8 @@
   ;; integrations/status: the summary form C++, Rust and Go serve.
   (let* ((state (reality-engine-lsp::make-perception-state-from-config
                  :dimension 5000
-                 :reality-url "http://localhost:3299"
-                 :localai-url "http://localhost:8000"
+                 :reality-url "https://localhost:3299"
+                 :localai-url "https://localhost:8000"
                  :localai-machine-dir "../localAIStack/data/machines"))
          (st (reality-engine-lsp::integrations-status-json state))
          (keys (lambda (o) (format nil "~{~a~^,~}" (reality-engine-lsp::object-keys-sorted o))))
