@@ -3531,6 +3531,48 @@ running loop, starts one timer, and returns the interval it runs at."
 ;; tuple and flows through the existing sensor-source path — no special-case
 ;; downstream of decode.
 
+;; Enabling the bridge is the MQTT integration registering, so it declares the
+;; sources its rules fix there and then, inactive, before any message
+;; (RealityEngine_CI#163 points 1 and 2a; #1199: this runtime used to create
+;; them on first signal only, so its MQTT source count followed what the broker
+;; happened to deliver). A rule qualifies when its topic filter has no wildcard
+;; (+ or #) and its sensorIdTemplate no capture ({n}); an empty template
+;; resolves to the topic. The same rule as Scala's MqttSources.declarable and
+;; C++'s MappingRegistry::declarable_sources. An existing source is left alone;
+;; ingest-mqtt-signal finds it by sensor id and earns its activity.
+(defun mqtt-declarable-p (rule)
+  (let ((filter (or (mqtt-mapping-rule-topic-filter rule) ""))
+        (tpl (or (mqtt-mapping-rule-sensor-id-template rule) "")))
+    (and (not (find-if (lambda (c) (member c '(#\+ #\#))) filter))
+         (not (find #\{ tpl)))))
+
+(defun declare-mqtt-sources (state registry)
+  "Declare REGISTRY's declarable sources on STATE's engine, inactive. Returns
+how many were declared."
+  (let ((engine (perception-state-engine state))
+        (declared 0))
+    (loop for rule across (mqtt-mapping-registry-rules registry)
+          when (mqtt-declarable-p rule)
+            do (let* ((topic (mqtt-mapping-rule-topic-filter rule))
+                      (tpl (or (mqtt-mapping-rule-sensor-id-template rule) ""))
+                      (sensor-id (if (string= tpl "") topic tpl))
+                      (ttl-ms (mqtt-mapping-rule-ttl-ms rule)))
+                 (unless (sensor-exists-p engine sensor-id)
+                   (ensure-source-id engine
+                                     (make-source :id sensor-id
+                                                  :kind "sensor"
+                                                  :name (format nil "mqtt:~a" topic)
+                                                  :active-p nil
+                                                  :region (make-region :offset (mqtt-mapping-rule-offset rule)
+                                                                       :length (mqtt-mapping-rule-length rule))
+                                                  :sensor-id sensor-id
+                                                  :last-value nil
+                                                  :last-updated 0
+                                                  :ttl-ms (if (and ttl-ms (> ttl-ms 0)) ttl-ms 30000)
+                                                  :origin "mqtt"))
+                   (incf declared))))
+    declared))
+
 (defun ingest-mqtt-signal (state sensor-id offset length values ttl-ms topic mapping-id)
   "Apply an MQTT-driven sensor update to the perception engine.  When a
 sensor source with sensor-id already exists, update its lastValue +
@@ -3598,6 +3640,7 @@ operator's input is invalid."
                                         (reality-engine-lsp::%mqtt-bridge-push-trigger current))))
           (mqtt-bridge-start bridge)
           (setf (perception-state-mqtt-bridge state) bridge)
+          (declare-mqtt-sources state new-registry)
           (obj "success" (json-bool t)
                "enabled" (json-bool t)
                "mappings" (length (mqtt-mapping-registry-rules new-registry))
@@ -3675,6 +3718,7 @@ string when input is invalid."
                 (progn
                   (mqtt-bridge-start bridge)
                   (setf (perception-state-mqtt-bridge state) bridge)
+                  (declare-mqtt-sources state new-registry)
                   (format *standard-output*
                           "[MQTT] bridge enabled via API — broker=~a:~a mappings=~a~%"
                           broker-host broker-port
@@ -3715,10 +3759,11 @@ startup — the PE still serves HTTP signals as a pure REST engine."
                  (bridge (make-mqtt-bridge cfg reg ingest trigger)))
             (mqtt-bridge-start bridge)
             (setf (perception-state-mqtt-bridge state) bridge)
-            (format *standard-output* "[MQTT] bridge enabled — broker=~a:~a mappings=~a~%"
+            (format *standard-output* "[MQTT] bridge enabled — broker=~a:~a mappings=~a declared=~a~%"
                     (mqtt-client-config-broker-host cfg)
                     (mqtt-client-config-broker-port cfg)
-                    (length (mqtt-mapping-registry-rules reg))))
+                    (length (mqtt-mapping-registry-rules reg))
+                    (declare-mqtt-sources state reg)))
         (error (c)
           (format *error-output* "[MQTT] bridge failed to start: ~a~%" c))))))
 
