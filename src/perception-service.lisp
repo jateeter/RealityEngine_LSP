@@ -866,23 +866,55 @@ letting the two runtimes disagree on order for the same endpoint."
          "push" push-result
          "timestamp" (now-ms))))
 
+(defun select-keys (object keys)
+  "A new object holding only KEYS of OBJECT that are present."
+  (let ((out (obj)))
+    (when (hash-table-p object)
+      (dolist (k keys)
+        (multiple-value-bind (v found) (gethash k object)
+          (when found (setf (gethash k out) v)))))
+    out))
+
 (defun integrations-status-json (state)
-  (obj "loaded" (json-bool (perception-state-integrations-loaded-p state))
-       "path" (or (perception-state-integrations-config-path state) +json-null+)
-       "error" (or (perception-state-integrations-load-error state) +json-null+)
-       "integrationCount" (if (jarray-p (perception-state-integrations state))
-                              (length (jarray-list (perception-state-integrations state)))
-                              0)
-       "integrations" (perception-state-integrations state)
-       "sourceMappings" (vectorize (mapcar (lambda (id)
-                                             (gethash id (perception-state-source-mappings state)))
-                                           (object-keys-sorted (perception-state-source-mappings state))))
-       "completionEndpoint" "/api/integrations/completions"
-       "ollama" (ollama-status-json state nil)
-       "openai" (openai-status-json state nil)
-       "acp" (acp-status-json state)
-       "healthkit" (healthkit-status-json state)
-       "carekit" (carekit-status-json state)))
+  "The summary of the loaded INTEGRATIONS_CONFIG, byte-compared 5-of-5
+(RealityEngine_CI SURFACE_SPEC.md \"A2A Framework Surface\", owner ruling
+RealityEngine_CI#1226). Each integration's sub-object is its configuration
+summary; probe results and contracts stay on its own status route."
+  (let* ((configured (perception-state-integrations state))
+         (integrations (if (jarray-p configured)
+                           (vectorize (mapcar (lambda (item)
+                                                (obj "id" (jstring item "id" "")
+                                                     "kind" (jstring item "kind" "")
+                                                     "enabled" (json-bool (jbool item "enabled" nil))))
+                                              (jarray-list configured)))
+                           (arr)))
+         (mappings (perception-state-source-mappings state))
+         (ids (object-keys-sorted mappings)))
+    (obj "loaded" (json-bool (perception-state-integrations-loaded-p state))
+         "path" (or (perception-state-integrations-config-path state) +json-null+)
+         "error" (or (perception-state-integrations-load-error state) +json-null+)
+         "integrationCount" (length integrations)
+         "sourceMappingCount" (length ids)
+         "integrations" integrations
+         "sourceMappings" (vectorize
+                           (mapcar (lambda (id)
+                                     (let ((m (gethash id mappings)))
+                                       (obj "id" id
+                                            "sensorId" (jstring m "sensorId" "")
+                                            "sensorIdTemplate" (jstring m "sensorIdTemplate" "")
+                                            "region" (let ((r (jget m "region"))) (if (jobject-p r) r +json-null+))
+                                            "ttlMs" (or (jnumber m "ttlMs" nil) +json-null+))))
+                                   ids))
+         "completionEndpoint" "/api/integrations/completions"
+         "ollama" (select-keys (ollama-status-json state nil)
+                               '("baseUrl" "completionSourceMappingId" "dispatchEndpoint" "model" "statusEndpoint"))
+         "openai" (select-keys (openai-status-json state nil)
+                               '("baseUrl" "completionSourceMappingId" "dispatchEndpoint" "hasApiKey" "model" "statusEndpoint"))
+         "acp" (acp-status-json state)
+         "healthkit" (select-keys (healthkit-status-json state)
+                                  '("bridgeId" "ingestEndpoint" "registryKey" "statusEndpoint" "tokenConfigured"))
+         "carekit" (select-keys (carekit-status-json state)
+                                '("bridgeId" "defaultSourceMappingId" "ingestEndpoint" "statusEndpoint" "tokenConfigured")))))
 
 (defun triggers-status-json (state)
   "Shape settled 3-of-3 in RealityEngine_CI SURFACE_SPEC.md, \"Dispatch surface

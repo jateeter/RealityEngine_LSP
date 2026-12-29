@@ -4,6 +4,7 @@
 
 (defun a2a-tests ()
   (format t "~&[a2a] JCS, HKDF/HMAC audit chain, CI#929 verdict, K7 policy, K2 routes~%")
+  (a2a-default-policy-and-status-1226-tests)
 
   ;; V-C1/V-C2: JCS + SHA-256
   (let ((jcs-input (reality-engine-lsp::parse-json
@@ -309,3 +310,62 @@
       (assert-true (>= (reality-engine-lsp::jnumber tele "dispatchesTotal" 0) 2) "K9 telemetry counts dispatches")
       (assert-true (>= (reality-engine-lsp::jnumber tele "mcpCallsTotal" 0) 1) "K9 telemetry counts MCP calls")
       (assert-true (eq t (reality-engine-lsp::jget agbom "mcpWrapped")) "K9 agbom declares mcpWrapped"))))
+
+;;; RealityEngine_CI#1226 (owner ruling 2026-12-29): the default policy is
+;;; A2A_FRAMEWORK_SPEC 7.2's document (golden vector V-G6), and a2a/status has
+;;; exactly SURFACE_SPEC's key sets.
+(defun a2a-default-policy-and-status-1226-tests ()
+  (let ((def (reality-engine-lsp::a2a-default-policy))
+        (clk (reality-engine-lsp::obj "instance" "inst-cpp-1-0001" "lamport" 300 "step" 1)))
+    (assert-equal "f01637e5cc69704e65bab224499794708f55abb727ef1cdb955190055963d348"
+                  (reality-engine-lsp::a2a-policy-digest def)
+                  "#1226 default policy digest is A2A_FRAMEWORK_SPEC 7.2's")
+    (dolist (hook '("steps/agentTrigger" "steps/userMessage" "steps/toolCallRequest" "steps/memoryStore"))
+      (dolist (req '(t nil))
+        (let ((payload (reality-engine-lsp::parse-json
+                        (format nil "{\"request\":{\"requestId\":\"req-default\",\"sessionId\":\"disp-default\"},\"caller\":{\"service\":\"localLangChainStack\"},\"extension\":{\"dispatch\":{\"dispatchId\":\"disp-default\",\"requiresApproval\":~:[false~;true~]}}}" req))))
+          (multiple-value-bind (dec _)
+              (reality-engine-lsp::a2a-evaluate-policy def hook payload :clock clk)
+            (declare (ignore _))
+            (assert-equal (if (and req (string/= hook "steps/memoryStore")) "ask" "allow")
+                          (reality-engine-lsp::jstring dec "disposition" "")
+                          (format nil "#1226 default policy at ~a requiresApproval=~a" hook req)))))))
+  (let* ((svc (reality-engine-lsp::make-a2a-service-from-env "inst-lsp-status-1226" :port 5600))
+         (keys (lambda (o) (format nil "~{~a~^,~}" (reality-engine-lsp::object-keys-sorted o)))))
+    (setf (reality-engine-lsp::a2a-service-policy-error svc) nil)
+    (let ((st (reality-engine-lsp::a2a-status-json svc)))
+      (assert-equal "a2aVersion,acsVersion,agbom,directory,enabled,instanceUuid,openSessions,participation,policyDigest,reA2aVersion,telemetry"
+                    (funcall keys st) "#1226 status keys")
+      (assert-equal "a2aVersion,acsVersion,boundaryTlsProfile,directoryAgents,mcpWrapped,policyDigest,reA2aVersion,tlsProfile"
+                    (funcall keys (reality-engine-lsp::jget st "agbom")) "#1226 agbom keys")
+      (assert-equal "commitsAllowed,commitsDenied,decisionsAllow,decisionsAsk,decisionsDeny,dispatchesDelivered,dispatchesFailed,dispatchesParked,dispatchesTotal,ingressCommitted,ingressTotal,mcpCallsTotal"
+                    (funcall keys (reality-engine-lsp::jget st "telemetry")) "#1226 telemetry keys"))
+    (setf (reality-engine-lsp::a2a-service-policy-error svc) "Cannot open RE_A2A_POLICY_PATH")
+    (assert-true (stringp (reality-engine-lsp::jget (reality-engine-lsp::a2a-status-json svc) "policyError"))
+                 "#1226 policyError present once a configured policy fails to load")
+    (reality-engine-lsp::a2a-dispatch-a2a svc 42)
+    (let ((tele (reality-engine-lsp::jget (reality-engine-lsp::a2a-status-json svc) "telemetry")))
+      (assert-equal 1 (reality-engine-lsp::jnumber tele "dispatchesTotal" 0) "#1226 a refused dispatch is counted")
+      (assert-equal 1 (reality-engine-lsp::jnumber tele "dispatchesFailed" 0) "#1226 ... as failed")))
+  ;; integrations/status: the summary form C++, Rust and Go serve.
+  (let* ((state (reality-engine-lsp::make-perception-state-from-config
+                 :dimension 5000
+                 :reality-url "https://localhost:3299"
+                 :localai-url "https://localhost:8000"
+                 :localai-machine-dir "../localAIStack/data/machines"))
+         (st (reality-engine-lsp::integrations-status-json state))
+         (keys (lambda (o) (format nil "~{~a~^,~}" (reality-engine-lsp::object-keys-sorted o))))
+         (mappings (coerce (reality-engine-lsp::jget st "sourceMappings") 'list))
+         (ids (mapcar (lambda (m) (reality-engine-lsp::jstring m "id" "")) mappings)))
+    (assert-equal "acp,carekit,completionEndpoint,error,healthkit,integrationCount,integrations,loaded,ollama,openai,path,sourceMappingCount,sourceMappings"
+                  (funcall keys st) "#1226 integrations/status keys")
+    (assert-equal (length mappings) (reality-engine-lsp::jnumber st "sourceMappingCount" -1)
+                  "#1226 sourceMappingCount counts the mappings")
+    (assert-true mappings "#1226 the default config carries mappings")
+    (assert-equal "id,region,sensorId,sensorIdTemplate,ttlMs" (funcall keys (first mappings))
+                  "#1226 mapping summary keys")
+    (assert-true (equal ids (sort (copy-list ids) #'string<)) "#1226 mappings ascending by id")
+    (assert-equal "bridgeId,ingestEndpoint,registryKey,statusEndpoint,tokenConfigured"
+                  (funcall keys (reality-engine-lsp::jget st "healthkit")) "#1226 healthkit summary keys")
+    (assert-equal "baseUrl,completionSourceMappingId,dispatchEndpoint,model,statusEndpoint"
+                  (funcall keys (reality-engine-lsp::jget st "ollama")) "#1226 ollama summary keys")))

@@ -525,12 +525,24 @@
   (decisions-ask 0)
   (mcp-calls-total 0)
   (commits-allowed 0)
-  (commits-denied 0))
+  (commits-denied 0)
+  (dispatches-delivered 0)
+  (dispatches-parked 0)
+  (dispatches-failed 0)
+  (ingress-total 0)
+  (ingress-committed 0))
 
 (defun a2a-default-policy ()
   (obj "policyVersion" +a2a-policy-version+
        "default" (obj "disposition" "allow" "reason" "default-allow")
-       "rules" (arr (obj "id" "ask-explicit-approval"
+       "rules" (arr (obj "id" "ask-trigger-approval"
+                         "hook" "steps/agentTrigger"
+                         "when" (obj "field" "extension.dispatch.requiresApproval"
+                                     "op" "eq"
+                                     "value" t)
+                         "then" (obj "disposition" "ask"
+                                     "reason" "requires-distinct-approver"))
+                    (obj "id" "ask-explicit-approval"
                          "hook" "steps/userMessage"
                          "when" (obj "field" "extension.dispatch.requiresApproval"
                                      "op" "eq"
@@ -732,7 +744,7 @@
                (a2a-service-directory-agents service))
       (setf agent-ids (sort agent-ids #'string<))
       (let ((agent-vec (vectorize agent-ids)))
-        (obj "participation" (if (a2a-service-enabled-p service) "active" "not-active")
+        (let ((status (obj "participation" (if (a2a-service-enabled-p service) "active" "not-active")
              "enabled" (json-bool (a2a-service-enabled-p service))
              "reA2aVersion" +re-a2a-version+
              "a2aVersion" +a2a-version+
@@ -748,15 +760,27 @@
                               "decisionsAsk" (a2a-service-decisions-ask service)
                               "mcpCallsTotal" (a2a-service-mcp-calls-total service)
                               "commitsAllowed" (a2a-service-commits-allowed service)
-                              "commitsDenied" (a2a-service-commits-denied service))
+                              "commitsDenied" (a2a-service-commits-denied service)
+                              "dispatchesDelivered" (a2a-service-dispatches-delivered service)
+                              "dispatchesParked" (a2a-service-dispatches-parked service)
+                              "dispatchesFailed" (a2a-service-dispatches-failed service)
+                              "ingressTotal" (a2a-service-ingress-total service)
+                              "ingressCommitted" (a2a-service-ingress-committed service))
              "agbom" (obj "reA2aVersion" +re-a2a-version+
                           "a2aVersion" +a2a-version+
                           "acsVersion" +acs-version+
                           "policyDigest" (or (a2a-service-policy-digest service) +json-null+)
                           "directoryAgents" agent-vec
                           "mcpWrapped" t
-                          "boundaryTlsProfile" "re-transport-2026.11")
-             "instanceUuid" (a2a-service-instance-uuid service))))))
+                          "boundaryTlsProfile" "re-transport-2026.11"
+                          ;; The negotiated protocol, beside the profile id.
+                          "tlsProfile" "TLSv1.3")
+             "instanceUuid" (a2a-service-instance-uuid service))))
+          ;; Present only when a configured policy failed to load, never
+          ;; null (RealityEngine_CI#1226).
+          (when (a2a-service-policy-error service)
+            (setf (gethash "policyError" status) (a2a-service-policy-error service)))
+          status)))))
 
 (defun a2a-list-asks (service &optional status-filter)
   (bt:with-lock-held ((a2a-service-lock service))
@@ -966,6 +990,7 @@
                                                        :clock clock
                                                        :replay-cache (a2a-service-replay-cache service)
                                                        :now-ms (now-ms)))
+                   (incf (a2a-service-ingress-total service))
                    (setf audit-entry (a2a-append-session-audit-locked service session-id hook eval-payload decision clock))
                    (setf disposition (jstring decision "disposition" "deny"))
                    (a2a-record-disposition-metric-locked service disposition)
@@ -990,7 +1015,9 @@
                        (let ((c-disp (jstring commit-decision "disposition" "deny")))
                          (a2a-record-disposition-metric-locked service c-disp)
                          (if (string= c-disp "allow")
-                             (progn (setf committed-p t) (incf (a2a-service-commits-allowed service)))
+                             (progn (setf committed-p t)
+                                    (incf (a2a-service-commits-allowed service))
+                                    (incf (a2a-service-ingress-committed service)))
                              (incf (a2a-service-commits-denied service))))))
                    (when (string= disposition "ask")
                      (setf ask-id (format nil "ask-~d" seq))
@@ -1052,11 +1079,27 @@
                     (cons 200 (a2a-jsonrpc-ok rpc-id res)))))))))))))
 
 (defun a2a-dispatch-a2a (service request &key transport on-dispatch-status)
+  "Every call counts once in dispatchesTotal and once in exactly one outcome,
+by the status it returns, early refusals included (SURFACE_SPEC \"A2A
+Framework Surface\", telemetry; RealityEngine_CI#1226)."
+  (let* ((out (a2a-dispatch-a2a-uncounted service request
+                                          :transport transport
+                                          :on-dispatch-status on-dispatch-status))
+         (st (if (jobject-p out) (jstring out "status" "") "")))
+    (bt:with-lock-held ((a2a-service-lock service))
+      (incf (a2a-service-dispatches-total service))
+      (cond ((string= st "delivered") (incf (a2a-service-dispatches-delivered service)))
+            ((or (string= st "parked") (string= st "pending"))
+             (incf (a2a-service-dispatches-parked service)))
+            (t (incf (a2a-service-dispatches-failed service)))))
+    out))
+
+(defun a2a-dispatch-a2a-uncounted (service request &key transport on-dispatch-status)
   (unless (jobject-p request)
-    (return-from a2a-dispatch-a2a (obj "status" "failed" "error" "dispatch request must be an object")))
+    (return-from a2a-dispatch-a2a-uncounted (obj "status" "failed" "error" "dispatch request must be an object")))
   (let ((dispatch-id (jstring request "dispatchId" "")))
     (when (zerop (length dispatch-id))
-      (return-from a2a-dispatch-a2a (obj "status" "failed" "error" "dispatchId is required")))
+      (return-from a2a-dispatch-a2a-uncounted (obj "status" "failed" "error" "dispatchId is required")))
     (let* ((attempt (truncate (or (jnumber request "attempt" nil) 1)))
            (agent-id (jstring request "agentId" ""))
            (target-url (let ((explicit (jstring request "targetUrl" "")))
@@ -1066,7 +1109,7 @@
                                (if (jobject-p resolved) (jstring resolved "url" "") ""))))))
       (when (zerop (length target-url))
         (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
-        (return-from a2a-dispatch-a2a
+        (return-from a2a-dispatch-a2a-uncounted
           (obj "dispatchId" dispatch-id "status" "failed" "error" "agent_directory_unresolved")))
       (let* ((uuid (a2a-service-instance-uuid service))
              (preparer (let ((p (jstring request "preparer" ""))) (if (plusp (length p)) p uuid)))
@@ -1090,14 +1133,13 @@
           (setf (gethash "context" ext-raw) (obj "scope" "dispatch" "contextId" context-id)))
         (when (a2a-contains-forbidden-token-key-p ext-raw)
           (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
-          (return-from a2a-dispatch-a2a
+          (return-from a2a-dispatch-a2a-uncounted
             (obj "dispatchId" dispatch-id "status" "failed" "error" "token_in_extension_forbidden")))
         (let ((pre-decision nil)
               (open-entry nil)
               (ask-id nil)
               (disp nil))
           (bt:with-lock-held ((a2a-service-lock service))
-            (incf (a2a-service-dispatches-total service))
             (let* ((s-seq (incf (a2a-service-sequence-counter service)))
                    (s-clock (obj "instance" uuid "lamport" s-seq "step" s-seq))
                    (s-payload (obj "request" (obj "requestId" (format nil "~a:start" message-id)
@@ -1180,14 +1222,14 @@
                        (unless (and (>= (length target-url) 8)
                                     (string-equal target-url "https://" :end1 8))
                          (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
-                         (return-from a2a-dispatch-a2a
+                         (return-from a2a-dispatch-a2a-uncounted
                            (obj "dispatchId" dispatch-id
                                 "status" "failed"
                                 "error" "tls_profile_violation: RE_TLS=on refuses plaintext target URL"
                                 "chainHash" (jget open-entry "chainHash"))))
                        (unless (and (tls-lane-p) (tls-serving-p))
                          (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
-                         (return-from a2a-dispatch-a2a
+                         (return-from a2a-dispatch-a2a-uncounted
                            (obj "dispatchId" dispatch-id
                                 "status" "failed"
                                 "error" "tls_profile_violation: RE_TLS=on requires RE_TLS_CA, RE_TLS_CERT, and RE_TLS_KEY"
@@ -1201,7 +1243,7 @@
                          (error (e) (setf transport-err (princ-to-string e)))))))
                (when transport-err
                  (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
-                 (return-from a2a-dispatch-a2a
+                 (return-from a2a-dispatch-a2a-uncounted
                    (obj "dispatchId" dispatch-id
                         "status" "failed"
                         "error" (format nil "a2a:transport:~a" transport-err)
