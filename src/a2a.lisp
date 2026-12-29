@@ -1149,7 +1149,7 @@ Framework Surface\", telemetry; RealityEngine_CI#1226)."
               (disp "allow")
               (stop-hook nil)
               (payload (obj "request" (obj "sessionId" dispatch-id
-                                           "nonce" (jstring request "nonce" "")
+                                           "nonce" ""
                                            "timestampMs" (now-ms))
                             "caller" (let ((c (jget request "caller" nil)))
                                        (if (jobject-p c) c (obj "service" "perception-engine")))
