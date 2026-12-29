@@ -1094,6 +1094,10 @@ Framework Surface\", telemetry; RealityEngine_CI#1226)."
             (t (incf (a2a-service-dispatches-failed service)))))
     out))
 
+(defparameter +a2a-egress-pre-send-hooks+
+  '("steps/sessionStart" "steps/agentTrigger" "steps/userMessage" "steps/turnStart" "steps/toolCallRequest")
+  "A2A 7.3's normative pre-send order (RealityEngine_CI#1229).")
+
 (defun a2a-dispatch-a2a-uncounted (service request &key transport on-dispatch-status)
   (unless (jobject-p request)
     (return-from a2a-dispatch-a2a-uncounted (obj "status" "failed" "error" "dispatch request must be an object")))
@@ -1135,63 +1139,65 @@ Framework Surface\", telemetry; RealityEngine_CI#1226)."
           (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
           (return-from a2a-dispatch-a2a-uncounted
             (obj "dispatchId" dispatch-id "status" "failed" "error" "token_in_extension_forbidden")))
+        ;; A2A 7.3 (RealityEngine_CI#1229): the five pre-send hooks in order,
+        ;; each decided against the same payload with requestId <messageId>:<hook>.
+        ;; allow goes on, modify carries its redaction forward, and deny, ask or
+        ;; defer stops the dispatch at that hook; a hook not reached is not recorded.
         (let ((pre-decision nil)
               (open-entry nil)
               (ask-id nil)
-              (disp nil))
+              (disp "allow")
+              (stop-hook nil)
+              (payload (obj "request" (obj "sessionId" dispatch-id
+                                           "nonce" (jstring request "nonce" "")
+                                           "timestampMs" (now-ms))
+                            "caller" (let ((c (jget request "caller" nil)))
+                                       (if (jobject-p c) c (obj "service" "perception-engine")))
+                            "target" (obj "agentId" agent-id "url" target-url)
+                            "prompt" (obj "text" prompt)
+                            "extension" ext-raw)))
           (bt:with-lock-held ((a2a-service-lock service))
-            (let* ((s-seq (incf (a2a-service-sequence-counter service)))
-                   (s-clock (obj "instance" uuid "lamport" s-seq "step" s-seq))
-                   (s-payload (obj "request" (obj "requestId" (format nil "~a:start" message-id)
-                                                  "sessionId" dispatch-id
-                                                  "nonce" ""
-                                                  "timestampMs" (now-ms))
-                                   "extension" ext-raw))
-                   (s-dec (obj "hook" "steps/sessionStart"
-                               "disposition" "allow"
-                               "reason" "dispatch-session-start"
-                               "policyDigest" (or (a2a-service-policy-digest service)
-                                                  (make-string 64 :initial-element #\0))
-                               "requestId" (format nil "~a:start" message-id)
-                               "sessionId" dispatch-id
-                               "clock" s-clock)))
-              (setf open-entry (a2a-append-session-audit-locked service dispatch-id "steps/sessionStart" s-payload s-dec s-clock)))
-            (let* ((g-seq (incf (a2a-service-sequence-counter service)))
-                   (g-clock (obj "instance" uuid "lamport" g-seq "step" g-seq))
-                   (g-payload (obj "request" (obj "requestId" message-id
-                                                  "sessionId" dispatch-id
-                                                  "nonce" ""
-                                                  "timestampMs" (now-ms))
-                                   "target" (obj "agentId" agent-id "url" target-url)
-                                   "extension" ext-raw)))
-              (setf pre-decision (a2a-evaluate-policy (a2a-service-policy service)
-                                                      "steps/toolCallRequest"
-                                                      g-payload
-                                                      :clock g-clock
-                                                      :now-ms (now-ms)))
-              (setf disp (jstring pre-decision "disposition" "deny"))
-              (a2a-record-disposition-metric-locked service disp)
-              (setf open-entry (a2a-append-session-audit-locked service dispatch-id "steps/toolCallRequest"
-                                                                g-payload pre-decision g-clock))
-              (when (string= disp "ask")
-                (setf ask-id (format nil "ask-~d" g-seq))
-                (setf (gethash ask-id (a2a-service-asks service))
-                      (obj "askId" ask-id
-                           "dispatchId" dispatch-id
-                           "sessionId" dispatch-id
-                           "hook" "steps/toolCallRequest"
-                           "reason" (jget pre-decision "reason" "")
-                           "requestHash" (jget open-entry "requestHash")
-                           "policyDigest" (jget pre-decision "policyDigest")
-                           "preparer" preparer
-                           "status" "pending"))
-                (push ask-id (a2a-service-ask-order service)))))
+            (dolist (hook +a2a-egress-pre-send-hooks+)
+              (let* ((seq (incf (a2a-service-sequence-counter service)))
+                     (clock (obj "instance" uuid "lamport" seq "step" seq))
+                     (eval-payload (a2a-deep-copy payload)))
+                (setf (gethash "requestId" (jget eval-payload "request"))
+                      (format nil "~a:~a" message-id hook))
+                (multiple-value-bind (dec effective)
+                    (a2a-evaluate-policy (a2a-service-policy service) hook eval-payload
+                                         :clock clock :now-ms (now-ms))
+                  (setf pre-decision dec
+                        disp (jstring dec "disposition" "deny"))
+                  (a2a-record-disposition-metric-locked service disp)
+                  (setf open-entry (a2a-append-session-audit-locked service dispatch-id hook
+                                                                    eval-payload dec clock))
+                  (cond
+                    ((string= disp "modify")
+                     (when (jobject-p effective) (setf payload effective)))
+                    ((member disp '("deny" "ask" "defer") :test #'string=)
+                     (setf stop-hook hook)
+                     (when (string= disp "ask")
+                       (setf ask-id (format nil "ask-~d" seq))
+                       (setf (gethash ask-id (a2a-service-asks service))
+                             (obj "askId" ask-id
+                                  "dispatchId" dispatch-id
+                                  "sessionId" dispatch-id
+                                  "hook" hook
+                                  "reason" (jget dec "reason" "")
+                                  "requestHash" (jget open-entry "requestHash")
+                                  "policyDigest" (jget dec "policyDigest")
+                                  "preparer" preparer
+                                  "status" "pending"))
+                       (push ask-id (a2a-service-ask-order service)))
+                     (return)))))))
+          (let ((p (jget payload "prompt" nil)))
+            (when (jobject-p p) (setf prompt (jstring p "text" prompt))))
           (cond
             ((string= disp "deny")
              (when on-dispatch-status (funcall on-dispatch-status dispatch-id "failed"))
              (obj "dispatchId" dispatch-id
                   "status" "failed"
-                  "error" (format nil "acs:deny:steps/toolCallRequest:~a" (jstring pre-decision "reason" ""))
+                  "error" (format nil "acs:deny:~a:~a" stop-hook (jstring pre-decision "reason" ""))
                   "chainHash" (jget open-entry "chainHash")
                   "decision" pre-decision))
             ((string= disp "ask")
@@ -1199,6 +1205,12 @@ Framework Surface\", telemetry; RealityEngine_CI#1226)."
              (obj "dispatchId" dispatch-id
                   "status" "parked"
                   "askId" ask-id
+                  "chainHash" (jget open-entry "chainHash")
+                  "decision" pre-decision))
+            ((string= disp "defer")
+             (when on-dispatch-status (funcall on-dispatch-status dispatch-id "parked"))
+             (obj "dispatchId" dispatch-id
+                  "status" "parked"
                   "chainHash" (jget open-entry "chainHash")
                   "decision" pre-decision))
             (t

@@ -5,6 +5,7 @@
 (defun a2a-tests ()
   (format t "~&[a2a] JCS, HKDF/HMAC audit chain, CI#929 verdict, K7 policy, K2 routes~%")
   (a2a-default-policy-and-status-1226-tests)
+  (a2a-egress-pre-send-sequence-1229-tests)
 
   ;; V-C1/V-C2: JCS + SHA-256
   (let ((jcs-input (reality-engine-lsp::parse-json
@@ -369,3 +370,63 @@
                   (funcall keys (reality-engine-lsp::jget st "healthkit")) "#1226 healthkit summary keys")
     (assert-equal "baseUrl,completionSourceMappingId,dispatchEndpoint,model,statusEndpoint"
                   (funcall keys (reality-engine-lsp::jget st "ollama")) "#1226 ollama summary keys")))
+
+;;; RealityEngine_CI#1229, A2A 7.3 (golden vector V-G7): the five pre-send hooks
+;;; are decided in order; deny/ask/defer stop the dispatch at that hook and no
+;;; later hook is decided; modify carries its redaction to later hooks.
+(defun a2a-egress-pre-send-sequence-1229-tests ()
+  (let* ((hooks reality-engine-lsp::+a2a-egress-pre-send-hooks+)
+         (rule (lambda (disp hook &optional extra)
+                 (let ((short (subseq hook 6)))
+                   (format nil "{\"id\":\"~a-~a\",\"hook\":\"~a\",\"when\":{\"field\":\"extension.dispatch.skill\",\"op\":\"eq\",\"value\":\"~a@~a\"},\"then\":{\"disposition\":\"~a\",\"reason\":\"~a-at-~a\"~@[,~a~]}}"
+                           disp short hook disp short disp disp short extra))))
+         (rules (append (mapcar (lambda (h) (funcall rule "deny" h)) hooks)
+                        (list (funcall rule "ask" "steps/agentTrigger")
+                              (funcall rule "defer" "steps/turnStart" "\"deferMs\":5000")
+                              (funcall rule "modify" "steps/userMessage" "\"redact\":[\"prompt.text\"]")
+                              "{\"id\":\"deny-redacted-prompt\",\"hook\":\"steps/toolCallRequest\",\"when\":{\"field\":\"prompt.text\",\"op\":\"eq\",\"value\":\"[REDACTED]\"},\"then\":{\"disposition\":\"deny\",\"reason\":\"saw-redacted-prompt\"}}")))
+         (policy (reality-engine-lsp::parse-json
+                  (format nil "{\"policyVersion\":\"re-a2a-policy-v0.1\",\"default\":{\"disposition\":\"allow\",\"reason\":\"default-allow\"},\"rules\":[~{~a~^,~}]}" rules)))
+         (svc (reality-engine-lsp::make-a2a-service-from-env "inst-lsp-1229" :port 5600))
+         (n 0)
+         (transport (lambda (url headers rpc)
+                      (declare (ignore url headers))
+                      (reality-engine-lsp::obj "jsonrpc" "2.0" "id" (reality-engine-lsp::jget rpc "id")
+                                               "result" (reality-engine-lsp::obj "task" (reality-engine-lsp::obj "id" "t" "status" (reality-engine-lsp::obj "state" "TASK_STATE_COMPLETED"))))))
+         (dispatch (lambda (skill)
+                     (incf n)
+                     (reality-engine-lsp::a2a-dispatch-a2a
+                      svc (reality-engine-lsp::obj "dispatchId" (format nil "disp-1229-~d" n)
+                                                   "targetUrl" "https://agent.localhost/a2a"
+                                                   "agentId" "agent-1" "skill" skill)
+                      :transport transport)))
+         (allows (lambda () (reality-engine-lsp::a2a-service-decisions-allow svc))))
+    (assert-equal "f9e51d27c0d3859f2049a94da3c1d4bdbbb7f0ea4aee2f96ba42e00f73146bb6"
+                  (reality-engine-lsp::a2a-policy-digest policy) "#1229 V-G7 policy digest")
+    (setf (reality-engine-lsp::a2a-service-policy svc) policy
+          (reality-engine-lsp::a2a-service-policy-digest svc) (reality-engine-lsp::a2a-policy-digest policy))
+    (let ((before (funcall allows)))
+      (assert-equal "delivered" (reality-engine-lsp::jstring (funcall dispatch "respond") "status" "") "#1229 all-allow delivers")
+      ;; 5 pre-send allows plus toolCallResult on delivery, as C++ (the post-send
+      ;; split with Scala, Rust and Go is reported on RealityEngine_CI#1229).
+      (assert-equal 6 (- (funcall allows) before) "#1229 all-allow decides the five pre-send hooks"))
+    (loop for h in hooks for i from 0
+          do (let* ((short (subseq h 6)) (before (funcall allows))
+                    (out (funcall dispatch (format nil "deny@~a" short))))
+               (assert-equal (format nil "acs:deny:~a:deny-at-~a" h short) (reality-engine-lsp::jstring out "error" "")
+                             (format nil "#1229 deny at ~a" h))
+               (assert-equal i (- (funcall allows) before) (format nil "#1229 allows before deny at ~a" h))))
+    (let* ((before (funcall allows))
+           (asked (funcall dispatch "ask@agentTrigger"))
+           (ask (gethash (reality-engine-lsp::jstring asked "askId" "") (reality-engine-lsp::a2a-service-asks svc))))
+      (assert-equal "parked" (reality-engine-lsp::jstring asked "status" "") "#1229 ask parks")
+      (assert-equal "steps/agentTrigger" (and ask (reality-engine-lsp::jstring ask "hook" "")) "#1229 the ask names its hook")
+      (assert-equal 1 (- (funcall allows) before) "#1229 ask at agentTrigger after one allow"))
+    (let* ((before (funcall allows))
+           (deferred (funcall dispatch "defer@turnStart")))
+      (assert-equal "parked" (reality-engine-lsp::jstring deferred "status" "") "#1229 defer parks")
+      (assert-equal "steps/turnStart" (reality-engine-lsp::jstring (reality-engine-lsp::jget deferred "decision") "hook" "") "#1229 defer at turnStart")
+      (assert-equal 3 (- (funcall allows) before) "#1229 defer after three allows"))
+    (assert-equal "acs:deny:steps/toolCallRequest:saw-redacted-prompt"
+                  (reality-engine-lsp::jstring (funcall dispatch "modify@userMessage") "error" "")
+                  "#1229 modify carries its redaction to toolCallRequest")))
