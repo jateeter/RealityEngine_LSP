@@ -3749,6 +3749,40 @@ comparator names, and what a load does with any other\"."
       (assert-true (>= (cdr (assoc "messagesUnmatched" stats :test #'string=)) 1)
                    "bridge counts the unmatched topic")))
 
+  ;; ── Declare at enable (RealityEngine_CI#1199) ──────────────────────────
+  ;; Rules fixing their own topic and sensor id declare inactive at enable;
+  ;; a wildcard or capture rule waits for first signal; a value earns activity.
+  (let* ((reg-json "{\"mappings\":[
+                      {\"id\":\"fixed\",\"topicFilter\":\"site/a/temp\",\"sensorIdTemplate\":\"a.temp\",
+                       \"region\":{\"offset\":2,\"length\":1},\"extract\":{\"type\":\"csv-float\"},\"ttlMs\":5000},
+                      {\"id\":\"plus\",\"topicFilter\":\"site/+/temp\",\"sensorIdTemplate\":\"x.temp\",
+                       \"region\":{\"offset\":3,\"length\":1},\"extract\":{\"type\":\"csv-float\"}},
+                      {\"id\":\"capture\",\"topicFilter\":\"site/b/temp\",\"sensorIdTemplate\":\"b.{1}\",
+                       \"region\":{\"offset\":4,\"length\":1},\"extract\":{\"type\":\"csv-float\"}},
+                      {\"id\":\"bare\",\"topicFilter\":\"site/c/temp\",
+                       \"region\":{\"offset\":5,\"length\":1},\"extract\":{\"type\":\"csv-float\"}}]}")
+         (registry (reality-engine-lsp::mqtt-mapping-registry-from-json
+                    (reality-engine-lsp::parse-json reg-json)))
+         (state (reality-engine-lsp::make-perception-state-from-config
+                 :dimension 16 :reality-url "https://127.0.0.1:1"
+                 :localai-url "https://127.0.0.1:1" :localai-machine-dir "/nonexistent"))
+         (engine (reality-engine-lsp::perception-state-engine state)))
+    (assert-equal 2 (reality-engine-lsp::declare-mqtt-sources state registry)
+                  "only rules fixing topic and id declare at enable")
+    (let ((a (reality-engine-lsp::sensor-exists-p engine "a.temp"))
+          (c (reality-engine-lsp::sensor-exists-p engine "site/c/temp")))
+      (assert-true a "fixed rule declared")
+      (assert-true c "an empty template declares under the topic")
+      (assert-true (null (reality-engine-lsp::sensor-exists-p engine "x.temp")) "wildcard rule not declared")
+      (when a
+        (assert-equal "mqtt:site/a/temp" (reality-engine-lsp::source-name a) "named after its topic")
+        (assert-true (not (reality-engine-lsp::source-active-p a)) "declared inactive")))
+    (assert-equal 0 (reality-engine-lsp::declare-mqtt-sources state registry)
+                  "declaring again leaves existing sources alone")
+    (reality-engine-lsp::ingest-mqtt-signal state "a.temp" 2 1 '(0.5d0) 5000 "site/a/temp" "fixed")
+    (let ((a (reality-engine-lsp::sensor-exists-p engine "a.temp")))
+      (assert-true (and a (reality-engine-lsp::source-active-p a)) "first value earns activity")))
+
   ;; ── MQTT bridge fan-out: one message → many rules ─────────────────────
   (let* ((reg-json "{\"mappings\":[
                       {\"id\":\"temp\",\"topicFilter\":\"s/x/v1\",
