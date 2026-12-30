@@ -818,13 +818,65 @@
     (push full (gethash session-id chains))
     full))
 
+(defparameter *a2a-forbidden-extension-keys*
+  '("token" "bearertoken" "bearer_token" "bearer-token"
+    "accesstoken" "access_token" "access-token" "authorization"
+    "aauthtoken" "aauth_token" "aauth-token"
+    "aauthaccess" "aauth_access" "aauth-access"
+    "signature-key" "signaturekey" "signature_key"
+    "signature-input" "signatureinput" "signature_input"
+    "privatekey" "private_key"))
+
+(defun a2a-word-char-p (ch)
+  (let ((c (char-code ch)))
+    (or (<= 65 c 90) (<= 97 c 122) (<= 48 c 57) (= c 95))))
+
+(defun a2a-b64u-char-p (ch)
+  (or (a2a-word-char-p ch) (char= ch #\-)))
+
+(defun a2a-contains-compact-jwt-p (s)
+  (let ((n (length s)))
+    (loop for i from 0 below (max 0 (- n 7)) do
+      (when (and (char= (char s i) #\e)
+                 (char= (char s (+ i 1)) #\y)
+                 (char= (char s (+ i 2)) #\J)
+                 (or (= i 0) (not (a2a-word-char-p (char s (1- i))))))
+        (let* ((p (+ i 3))
+               (p1-start p))
+          (loop while (and (< p n) (a2a-b64u-char-p (char s p))) do (incf p))
+          (when (and (> p p1-start) (< p n) (char= (char s p) #\.))
+            (incf p)
+            (let ((p2-start p))
+              (loop while (and (< p n) (a2a-b64u-char-p (char s p))) do (incf p))
+              (when (and (> p p2-start) (< p n) (char= (char s p) #\.))
+                (incf p)
+                (let ((p3-start p))
+                  (loop while (and (< p n) (a2a-b64u-char-p (char s p))) do (incf p))
+                  (when (and (> p p3-start)
+                             (or (= p n) (not (a2a-b64u-char-p (char s p)))))
+                    (return-from a2a-contains-compact-jwt-p t)))))))))
+    nil))
+
+(defun a2a-string-leaks-credential-p (s)
+  (or (a2a-contains-compact-jwt-p s)
+      (let ((low (string-downcase s)))
+        (or (search "bearer " low)
+            (search "sig=jwt;" low)))))
+
 (defun a2a-contains-forbidden-token-key-p (node)
   (cond
+    ((stringp node) (and (a2a-string-leaks-credential-p node) t))
     ((vectorp node) (loop for item across node thereis (a2a-contains-forbidden-token-key-p item)))
     ((jobject-p node)
+     (multiple-value-bind (_k has-kty) (gethash "kty" node)
+       (declare (ignore _k))
+       (multiple-value-bind (_d has-d) (gethash "d" node)
+         (declare (ignore _d))
+         (when (and has-kty has-d)
+           (return-from a2a-contains-forbidden-token-key-p t))))
      (maphash (lambda (k v)
                 (let ((kl (string-downcase k)))
-                  (when (or (member kl '("token" "bearertoken" "accesstoken" "authorization") :test #'string=)
+                  (when (or (member kl *a2a-forbidden-extension-keys* :test #'string=)
                             (a2a-contains-forbidden-token-key-p v))
                     (return-from a2a-contains-forbidden-token-key-p t))))
               node)
