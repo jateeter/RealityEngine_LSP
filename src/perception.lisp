@@ -5,9 +5,14 @@
   machine-id machine-name sequence-name sequence-metadata test-sequence inputs cursor loop-p
   sensor-id last-value last-updated ttl-ms
   ;; Provenance — which integration feeds this source ("mqtt", "openclaw",
-  ;; "ollama", "healthkit", "carekit", "localai", "signal").  NIL for
-  ;; manually created sources; omitted from JSON when unset.
+  ;; "ollama", "healthkit", "carekit", "localai", "signal", "a2a",
+  ;; "a2a.foreign.<uuid>").  NIL for manually created sources; omitted from JSON
+  ;; when unset.
   origin
+  ;; Cross-instance AAuth attribution (AAUTH-16): verified foreign instance URN
+  ;; and isolation marker. Omitted from JSON when unset / local.
+  (origin-instance nil)
+  (foreign-origin-p nil)
   ;; Activation instant: the global step at which the source last became active
   ;; (ARBITER_CONTRACT.md section 4.4b). Within a composition tier the source
   ;; activated earliest keeps a contended cell. Not serialised on the listing;
@@ -406,7 +411,11 @@ and its machine never receives input."
                (jget out "lastUpdated") last-updated
                (jget out "ttlMs") ttl)
          (when (source-origin source)
-           (setf (jget out "origin") (source-origin source)))))
+           (setf (jget out "origin") (source-origin source)))
+         (when (source-origin-instance source)
+           (setf (jget out "originInstance") (source-origin-instance source)))
+         (when (source-foreign-origin-p source)
+           (setf (jget out "foreignOrigin") (json-bool t)))))
       (t
        (setf (jget out "pattern") (or (source-pattern source) "constant")
              (jget out "frequency") (or (source-frequency source) 1.0d0)
@@ -544,6 +553,14 @@ pause is run state (RealityEngine_CI#163 point 3)."
          (prev (gethash (source-id source) table))
          (prev-active (and prev (source-active-p prev)))
          (prev-instant (and prev (source-activated-at prev))))
+    ;; Ownership isolation (AAUTH-16): foreign-origin and locally owned sources
+    ;; (or sources from distinct foreign instances) never merge or overwrite.
+    (when (and prev
+               (or (not (eq (not (not (source-foreign-origin-p prev)))
+                            (not (not (source-foreign-origin-p source)))))
+                   (not (equal (or (source-origin-instance prev) "")
+                               (or (source-origin-instance source) "")))))
+      (error "source_ownership_conflict: foreign-origin and locally owned sources cannot merge or overwrite"))
     (derive-sensor-activity source)
     ;; Activation instant (section 4.4b): a source that was already active and
     ;; stays active keeps its claim; any other registration is a new activation.
@@ -555,6 +572,76 @@ pause is run state (RealityEngine_CI#163 point 3)."
       (remhash (source-id source) (perception-engine-contention-counters engine)))
     (setf (gethash (source-id source) table) source))
   source)
+
+(defun register-a2a-ingress-source (engine values ext &key origin-instance foreign-origin-p)
+  "Register a sensor Source from a committed A2A message/send payload,
+isolating foreign-origin Sources under foreign:<origin-uuid>:<base-id> (AAUTH-16)."
+  (unless (jobject-p values)
+    (return-from register-a2a-ingress-source nil))
+  (let* ((keys (sort (loop for k being the hash-keys of values collect (string k)) #'string<))
+         (nums nil))
+    (dolist (k keys)
+      (let ((v (gethash k values)))
+        (cond ((numberp v) (push (coerce v 'double-float) nums))
+              ((vectorp v)
+               (loop for el across v
+                     when (numberp el) do (push (coerce el 'double-float) nums))))))
+    (setf nums (nreverse nums))
+    (when (null nums)
+      (return-from register-a2a-ingress-source nil))
+    (let* ((ext-disp (and (jobject-p ext) (let ((d (jget ext "dispatch" nil))) (and (jobject-p d) d))))
+           (ext-frame (and (jobject-p ext) (let ((f (jget ext "frame" nil))) (and (jobject-p f) f))))
+           (base-id (or (let ((s (and ext-disp (jstring ext-disp "sensorId" "")))) (and s (plusp (length s)) s))
+                        (let ((s (and ext-frame (jstring ext-frame "assetId" "")))) (and s (plusp (length s)) s))
+                        (let ((s (and ext-disp (jstring ext-disp "dispatchId" "")))) (and s (plusp (length s)) s))
+                        "a2a-ingress"))
+           (reg-obj (or (and ext-disp (let ((r (jget ext-disp "region" nil))) (and (jobject-p r) r)))
+                        (and ext-frame (let ((r (jget ext-frame "region" nil))) (and (jobject-p r) r)))))
+           (reg-off (if reg-obj (truncate (or (jnumber reg-obj "offset" 0) 0)) 0))
+           (reg-len (if reg-obj (truncate (or (jnumber reg-obj "length" 0) 0)) 0))
+           (region (if (and (>= reg-off 0) (> reg-len 0))
+                       (make-region :offset reg-off :length reg-len)
+                       (make-region :offset 0 :length (length nums))))
+           (raw-ttl (and ext-disp (jnumber ext-disp "ttlMs" nil)))
+           (ttl (if (and raw-ttl (> raw-ttl 0)) (truncate raw-ttl) 30000)))
+      (if (and foreign-origin-p origin-instance (plusp (length origin-instance)))
+          (let* ((low (string-downcase (string-trim '(#\Space #\Tab #\Return #\Newline) origin-instance)))
+                 (prefix "urn:uuid:")
+                 (uuid (if (and (> (length low) (length prefix))
+                                (string= prefix low :end2 (length prefix)))
+                           (subseq low (length prefix))
+                           low))
+                 (scoped (format nil "foreign:~a:~a" uuid base-id)))
+            (ensure-source-id
+             engine
+             (make-source :id scoped
+                          :kind "sensor"
+                          :name scoped
+                          :active-p t
+                          :region region
+                          :sensor-id scoped
+                          :last-value nums
+                          :last-updated (now-ms)
+                          :ttl-ms ttl
+                          :origin (format nil "a2a.foreign.~a" uuid)
+                          :origin-instance (format nil "urn:uuid:~a" uuid)
+                          :foreign-origin-p t
+                          :caused-by *request-clock*)))
+          (ensure-source-id
+           engine
+           (make-source :id base-id
+                        :kind "sensor"
+                        :name (format nil "a2a:~a" base-id)
+                        :active-p t
+                        :region region
+                        :sensor-id base-id
+                        :last-value nums
+                        :last-updated (now-ms)
+                        :ttl-ms ttl
+                        :origin "a2a"
+                        :origin-instance nil
+                        :foreign-origin-p nil
+                        :caused-by *request-clock*))))))
 
 (defun sources-in-canonical-order (engine)
   "Sources ordered by (name, id).
