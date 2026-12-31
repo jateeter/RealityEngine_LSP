@@ -2241,8 +2241,47 @@ the file; nothing read from inside it."
                (assert-true (stringp (reality-engine-lsp::json-stringify reply)) "the dispatch reply encodes")
                (assert-equal (reality-engine-lsp::json-stringify clock)
                              (reality-engine-lsp::json-stringify (reality-engine-lsp::jget completion "causedBy"))
-                             "in-PE completion causedBy is the dispatch record's clock"))))
-      (setf (fdefinition 'reality-engine-lsp::http-request-json) original))))
+                             "in-PE completion causedBy is the dispatch record's clock")
+               (assert-equal "c-1" (reality-engine-lsp::jstring completion "correlationId" nil)
+                             "the commit carries the record's correlationId, not the dispatch id")
+               (assert-equal "e-1" (reality-engine-lsp::jstring completion "envelopeId" nil)
+                             "the commit carries the record's envelopeId")
+               (assert-equal "[0.5]"
+                             (reality-engine-lsp::json-stringify
+                              (reality-engine-lsp::jget (reality-engine-lsp::jget
+                                                         (reality-engine-lsp::jget (reality-engine-lsp::jget reply "completion") "signal") "source")
+                                                        "lastValue"))
+                             "the caller's values are committed, not the model's")))
+           ;; commitCompletion false: delivered, nothing committed, as on C++.
+           (let ((reply (reality-engine-lsp::dispatch-ollama
+                         state (reality-engine-lsp::obj "dispatchId" "dispatch-1" "sourceMappingId" "risk"
+                                                        "commitCompletion" reality-engine-lsp::+json-false+
+                                                        "values" (vector "not-a-number")))))
+             (assert-true (reality-engine-lsp::jbool reply "success" nil) "an opted-out dispatch is delivered")
+             (assert-true (not (reality-engine-lsp::jbool reply "completionCommitted" t)) "an opted-out dispatch commits nothing")
+             (assert-equal "null" (reality-engine-lsp::json-stringify (reality-engine-lsp::jget reply "completion"))
+                           "an opted-out dispatch has no completion"))
+           ;; A refused commit fails the dispatch instead of reading as delivered.
+           (let ((ingest (fdefinition 'reality-engine-lsp::ingest-completion)))
+             (unwind-protect
+                  (progn
+                    (setf (fdefinition 'reality-engine-lsp::ingest-completion)
+                          (lambda (state body) (declare (ignore state body))
+                            (cons 422 (reality-engine-lsp::obj "error" "refused"))))
+                    (let ((reply (reality-engine-lsp::dispatch-ollama
+                                  state (reality-engine-lsp::obj "dispatchId" "dispatch-1" "sourceMappingId" "risk"
+                                                                 "values" (vector 0.5)))))
+                      (assert-true (not (reality-engine-lsp::jbool reply "success" t)) "a refused commit fails the dispatch")
+                      (assert-equal "failed"
+                                    (reality-engine-lsp::jstring (reality-engine-lsp::lookup-dispatch-record state "dispatch-1") "status" nil)
+                                    "a refused commit marks the record failed")))
+               (setf (fdefinition 'reality-engine-lsp::ingest-completion) ingest))))
+      (setf (fdefinition 'reality-engine-lsp::http-request-json) original))
+    ;; A value string is parsed as a decimal, never read as Lisp.
+    (assert-equal :invalid (reality-engine-lsp::completion-scalar-number "#.(+ 40 2)") "no reader evaluation")
+    (assert-equal :invalid (reality-engine-lsp::completion-scalar-number "1/2") "no ratios")
+    (assert-equal :invalid (reality-engine-lsp::completion-scalar-number "#x10") "no reader syntax")
+    (assert-equal 0.01d0 (reality-engine-lsp::completion-scalar-number " 1E-2") "a decimal with an exponent")))
 
 ;; RealityEngine_LSP#179, #180): the OpenAI route defaults to the local LLM, the
 ;; key is optional, and nemotron-3-nano gets no text.format but the completion
