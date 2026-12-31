@@ -175,6 +175,37 @@
                                                    (reality-engine-lsp::obj "bearerToken" "secret"))))))
            (r-leak (reality-engine-lsp::a2a-handle-rpc svc hdrs leak)))
       (assert-equal 400 (car r-leak) "Token leak rejected 400"))
+    ;; Extended AAUTH-17 V-X2 credential leak checks
+    (dolist (case-pair
+             (list
+              (cons "token key" (reality-engine-lsp::obj "frame" (reality-engine-lsp::obj "capabilityScope" (reality-engine-lsp::obj "token" "secret-bearer-leak"))))
+              (cons "accessToken key" (reality-engine-lsp::obj "frame" (reality-engine-lsp::obj "accessToken" "opaque-access-leak")))
+              (cons "signature-key" (reality-engine-lsp::obj "frame" (reality-engine-lsp::obj "signature-key" "sig=jwt; jwt=\"eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln\"")))
+              (cons "aauthAccess" (reality-engine-lsp::obj "frame" (reality-engine-lsp::obj "capabilityScope" (reality-engine-lsp::obj "aauthAccess" "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln"))))
+              (cons "signature-input" (reality-engine-lsp::obj "dispatch" (reality-engine-lsp::obj "signature-input" "sig=(\"@method\")")))
+              (cons "private_key" (reality-engine-lsp::obj "dispatch" (reality-engine-lsp::obj "private_key" "raw-key")))
+              (cons "private JWK kty+d" (reality-engine-lsp::obj "dispatch" (reality-engine-lsp::obj "jwk" (reality-engine-lsp::obj "kty" "OKP" "crv" "Ed25519" "x" "pub" "d" "priv"))))
+              (cons "Authorization header" (reality-engine-lsp::obj "headers" (reality-engine-lsp::obj "Authorization" "Bearer leaked-header")))
+              (cons "compact JWT string" (reality-engine-lsp::obj "dispatch" (reality-engine-lsp::obj "note" "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln")))
+              (cons "Bearer string" (reality-engine-lsp::obj "dispatch" (reality-engine-lsp::obj "note" "Bearer leaked-value")))
+              (cons "sig=jwt; string" (reality-engine-lsp::obj "dispatch" (reality-engine-lsp::obj "note" "sig=jwt; jwt=\"abc\"")))))
+      (let* ((rpc (reality-engine-lsp::obj
+                   "jsonrpc" "2.0" "id" "rpc-vx2" "method" "message/send"
+                   "params" (reality-engine-lsp::obj
+                             "message" (reality-engine-lsp::obj
+                                        "messageId" "m-vx2" "contextId" "s-vx2"
+                                        "metadata" (reality-engine-lsp::obj
+                                                    reality-engine-lsp::+re-a2a-extension-uri+
+                                                    (cdr case-pair))))))
+             (res (reality-engine-lsp::a2a-handle-rpc svc hdrs rpc)))
+        (assert-equal 400 (car res) (format nil "V-X2 rejected 400: ~A" (car case-pair)))))
+    (assert-true
+     (not (reality-engine-lsp::a2a-contains-forbidden-token-key-p
+           (reality-engine-lsp::obj
+            "profile" #("dispatch" "frame")
+            "dispatch" (reality-engine-lsp::obj "jwk" (reality-engine-lsp::obj "kty" "OKP" "crv" "Ed25519" "x" "example-public-x"))
+            "frame" (reality-engine-lsp::obj "assetId" "asset-1" "capabilityScope" (reality-engine-lsp::obj "frameId" "asset-1" "scopes" #("pod:read"))))))
+     "Clean extension with public JWK (no d) passes V-X2")
     (let* ((ask-rpc (reality-engine-lsp::obj
                      "jsonrpc" "2.0" "id" "rpc-ask" "method" "message/send"
                      "params" (reality-engine-lsp::obj
