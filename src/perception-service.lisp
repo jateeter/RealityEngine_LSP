@@ -3033,7 +3033,17 @@ running loop, starts one timer, and returns the interval it runs at."
                         (cb (lambda (d-id st-str)
                               (actor-ask actor (lambda (state)
                                                  (update-dispatch-record state d-id (obj "status" st-str))))))
-                        (res (a2a-handle-rpc svc headers body :on-dispatch-status cb)))
+                        (commit-cb (lambda (vals ext origin-attr)
+                                     (actor-ask actor
+                                                (lambda (state)
+                                                  (register-a2a-ingress-source
+                                                   (perception-state-engine state)
+                                                   vals ext
+                                                   :origin-instance (getf origin-attr :origin-instance)
+                                                   :foreign-origin-p (getf origin-attr :foreign-origin-p))))))
+                        (res (a2a-handle-rpc svc headers body
+                                             :on-dispatch-status cb
+                                             :on-attributed-commit commit-cb)))
                    (json-response (cdr res) (car res)))))
    (make-route "GET" "/api/integrations/a2a/status"
                (lambda (_ body query)

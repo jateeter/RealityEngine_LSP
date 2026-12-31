@@ -6,6 +6,7 @@
   (format t "~&[a2a] JCS, HKDF/HMAC audit chain, CI#929 verdict, K7 policy, K2 routes~%")
   (a2a-default-policy-and-status-1226-tests)
   (a2a-egress-pre-send-sequence-1229-tests)
+  (a2a-aauth-16-foreign-origin-attribution-285-tests)
 
   ;; V-C1/V-C2: JCS + SHA-256
   (let ((jcs-input (reality-engine-lsp::parse-json
@@ -430,3 +431,175 @@
     (assert-equal "acs:deny:steps/toolCallRequest:saw-redacted-prompt"
                   (reality-engine-lsp::jstring (funcall dispatch "modify@userMessage") "error" "")
                   "#1229 modify carries its redaction to toolCallRequest")))
+
+(defun a2a-aauth-16-foreign-origin-attribution-285-tests ()
+  (let* ((own-uuid "11111111-1111-4111-8111-111111111111")
+         (foreign-uuid-a "22222222-2222-4222-8222-222222222222")
+         (foreign-urn-a (concatenate 'string "urn:uuid:" foreign-uuid-a))
+         (foreign-uuid-b "33333333-3333-4333-8333-333333333333")
+         (foreign-urn-b (concatenate 'string "urn:uuid:" foreign-uuid-b))
+         (preserved-inst "44444444-4444-4444-8444-444444444444")
+         (svc (reality-engine-lsp::make-a2a-service-from-env own-uuid :port 5600))
+         (pe (reality-engine-lsp::make-perception-engine-state 8)))
+    (setf (reality-engine-lsp::a2a-service-policy svc) (reality-engine-lsp::a2a-default-policy)
+          (reality-engine-lsp::a2a-service-policy-digest svc)
+          (reality-engine-lsp::a2a-policy-digest (reality-engine-lsp::a2a-default-policy)))
+    ;; Seed locally owned Source "asset-shared"
+    (reality-engine-lsp::ensure-source-id
+     pe
+     (reality-engine-lsp::make-source
+      :id "asset-shared" :kind "sensor" :name "local-asset-shared" :active-p t
+      :region (reality-engine-lsp::make-region :offset 0 :length 1)
+      :sensor-id "asset-shared" :last-value (list 0.9d0)
+      :last-updated (reality-engine-lsp::now-ms) :ttl-ms 30000 :origin "localai"))
+    (flet ((make-rpc (id asset-id cont-id gen frame-inst val &optional req-approval)
+             (reality-engine-lsp::obj
+              "jsonrpc" "2.0" "id" id "method" "SendMessage"
+              "params" (reality-engine-lsp::obj
+                        "message" (reality-engine-lsp::obj
+                                   "messageId" (format nil "m-~a" id)
+                                   "contextId" "sess-shared"
+                                   "parts" (reality-engine-lsp::arr
+                                            (reality-engine-lsp::obj "data" (reality-engine-lsp::obj "values" (reality-engine-lsp::obj "score" val))))
+                                   "metadata" (reality-engine-lsp::obj
+                                               reality-engine-lsp::+re-a2a-extension-uri+
+                                               (reality-engine-lsp::obj
+                                                "profile" (reality-engine-lsp::arr "dispatch" "frame")
+                                                "dispatch" (reality-engine-lsp::obj
+                                                            "dispatchId" (format nil "disp-~a" id)
+                                                            "sensorId" asset-id
+                                                            "requiresApproval" (reality-engine-lsp::json-bool req-approval))
+                                                "frame" (reality-engine-lsp::obj
+                                                         "assetId" asset-id
+                                                         "instanceUuid" frame-inst
+                                                         "continuation" (reality-engine-lsp::obj
+                                                                         "continuationId" cont-id
+                                                                         "generation" gen))))))))
+           (commit-cb (vals ext origin-attr)
+             (reality-engine-lsp::register-a2a-ingress-source
+              pe vals ext
+              :origin-instance (getf origin-attr :origin-instance)
+              :foreign-origin-p (getf origin-attr :foreign-origin-p))))
+      ;; 1. Own-instance ingress
+      (let* ((local-hdrs `(("A2A-Version" . "1.0")
+                           ("A2A-Extensions" . ,reality-engine-lsp::+re-a2a-extension-uri+)
+                           ("X-AAuth-Verified" . "true")))
+             (r1 (reality-engine-lsp::a2a-handle-rpc svc local-hdrs (make-rpc "local-1" "asset-local" "k-1" 1 own-uuid 0.75d0)
+                                                     :on-attributed-commit #'commit-cb))
+             (local-src (gethash "asset-local" (reality-engine-lsp::perception-engine-sources pe))))
+        (assert-equal 200 (car r1) "#285 own-instance returns 200")
+        (assert-true (null (reality-engine-lsp::jget (reality-engine-lsp::jget (cdr r1) "result") "foreignOrigin" nil))
+                     "#285 own-instance omits foreignOrigin")
+        (assert-true (and local-src (not (reality-engine-lsp::source-foreign-origin-p local-src))
+                          (string= (reality-engine-lsp::source-origin local-src) "a2a"))
+                     "#285 own-instance registers local Source")
+        ;; Record local frame for asset-shared:k-1
+        (let ((r-ls (reality-engine-lsp::a2a-handle-rpc svc local-hdrs (make-rpc "local-shared" "asset-shared" "k-1" 1 own-uuid 0.9d0))))
+          (assert-equal 200 (car r-ls) "#285 local frame recorded")))
+
+      ;; 2. Unverified X-AAuth-Origin-Instance ignored
+      (let* ((unv-hdrs `(("A2A-Version" . "1.0")
+                         ("A2A-Extensions" . ,reality-engine-lsp::+re-a2a-extension-uri+)
+                         ("X-AAuth-Origin-Instance" . ,foreign-urn-a)))
+             (r-unv (reality-engine-lsp::a2a-handle-rpc svc unv-hdrs (make-rpc "unv-1" "asset-unv" "k-unv" 1 own-uuid 0.5d0)
+                                                        :on-attributed-commit #'commit-cb)))
+        (assert-equal 200 (car r-unv) "#285 unverified returns 200")
+        (assert-true (null (reality-engine-lsp::jget (reality-engine-lsp::jget (cdr r-unv) "result") "foreignOrigin" nil))
+                     "#285 unverified X-AAuth-Origin-Instance ignored"))
+
+      ;; 3. Verified self-URN treated as own-instance
+      (let* ((self-hdrs `(("A2A-Version" . "1.0")
+                          ("A2A-Extensions" . ,reality-engine-lsp::+re-a2a-extension-uri+)
+                          ("X-AAuth-Verified" . "true")
+                          ("X-AAuth-Origin-Instance" . ,(concatenate 'string "urn:uuid:" own-uuid))))
+             (r-self (reality-engine-lsp::a2a-handle-rpc svc self-hdrs (make-rpc "self-1" "asset-self" "k-self" 1 own-uuid 0.4d0)
+                                                         :on-attributed-commit #'commit-cb)))
+        (assert-equal 200 (car r-self) "#285 self-URN returns 200")
+        (assert-true (null (reality-engine-lsp::jget (reality-engine-lsp::jget (cdr r-self) "result") "foreignOrigin" nil))
+                     "#285 verified self-URN treated as own-instance"))
+
+      ;; 4. Verified malformed X-AAuth-Origin-Instance refused 400
+      (let* ((bad-hdrs `(("A2A-Version" . "1.0")
+                         ("A2A-Extensions" . ,reality-engine-lsp::+re-a2a-extension-uri+)
+                         ("X-AAuth-Verified" . "true")
+                         ("X-AAuth-Origin-Instance" . "not-a-valid-urn")))
+             (r-bad (reality-engine-lsp::a2a-handle-rpc svc bad-hdrs (make-rpc "bad-1" "asset-bad" "k-bad" 1 own-uuid 0.1d0)
+                                                        :on-attributed-commit #'commit-cb)))
+        (assert-equal 400 (car r-bad) "#285 malformed verified origin refused 400")
+        (assert-equal "invalid_origin_instance"
+                      (reality-engine-lsp::jstring (reality-engine-lsp::jget (cdr r-bad) "error") "message" "")
+                      "#285 malformed verified origin error message"))
+
+      ;; 5. Verified cross-instance ingress colliding with local asset-shared & k-1
+      (let* ((foreign-hdrs-a `(("A2A-Version" . "1.0")
+                               ("A2A-Extensions" . ,reality-engine-lsp::+re-a2a-extension-uri+)
+                               ("X-AAuth-Verified" . "true")
+                               ("X-AAuth-Origin-Instance" . ,foreign-urn-a)
+                               ("X-AAuth-Agent-Sub" . "aauth:peer@agents.realityengine.local")))
+             (r-fa (reality-engine-lsp::a2a-handle-rpc svc foreign-hdrs-a (make-rpc "foreign-a" "asset-shared" "k-1" 9 preserved-inst 0.2d0)
+                                                       :on-attributed-commit #'commit-cb))
+             (f-res (reality-engine-lsp::jget (cdr r-fa) "result"))
+             (f-task (reality-engine-lsp::jget f-res "task"))
+             (art-ext (reality-engine-lsp::jget (reality-engine-lsp::jget (aref (reality-engine-lsp::jget f-task "artifacts") 0) "metadata")
+                                                reality-engine-lsp::+re-a2a-extension-uri+))
+             (art-frame (reality-engine-lsp::jget art-ext "frame"))
+             (still-local (gethash "asset-shared" (reality-engine-lsp::perception-engine-sources pe)))
+             (foreign-src-id (format nil "foreign:~a:asset-shared" foreign-uuid-a))
+             (foreign-src-a (gethash foreign-src-id (reality-engine-lsp::perception-engine-sources pe)))
+             (frames (reality-engine-lsp::a2a-inbound-frames-json svc))
+             (local-rec (gethash "local:asset-shared:k-1" frames))
+             (foreign-rec (gethash (format nil "foreign:~a:asset-shared:k-1" foreign-urn-a) frames)))
+        (assert-equal 200 (car r-fa) "#285 verified foreign ingress returns 200")
+        (assert-equal foreign-urn-a (reality-engine-lsp::jstring f-res "originInstance" "") "#285 result originInstance")
+        (assert-equal foreign-urn-a (reality-engine-lsp::jstring f-task "originInstance" "") "#285 task originInstance")
+        (assert-equal preserved-inst (reality-engine-lsp::jstring art-frame "instanceUuid" "") "#285 frame instanceUuid preserved unchanged")
+        (assert-equal 9 (reality-engine-lsp::jnumber (reality-engine-lsp::jget art-frame "continuation") "generation" 0)
+                      "#285 frame continuation generation preserved unchanged")
+        (assert-true (and still-local (not (reality-engine-lsp::source-foreign-origin-p still-local))
+                          (string= (reality-engine-lsp::source-origin still-local) "localai")
+                          (= (first (reality-engine-lsp::source-last-value still-local)) 0.9d0))
+                     "#285 local Source untouched by colliding foreign ingress")
+        (assert-true (and foreign-src-a (reality-engine-lsp::source-foreign-origin-p foreign-src-a)
+                          (string= (reality-engine-lsp::source-origin-instance foreign-src-a) foreign-urn-a)
+                          (string= (reality-engine-lsp::source-origin foreign-src-a) (format nil "a2a.foreign.~a" foreign-uuid-a))
+                          (= (first (reality-engine-lsp::source-last-value foreign-src-a)) 0.2d0))
+                     "#285 foreign Source registered isolated and attributed")
+        ;; Direct ownership conflict guard
+        (let ((threw nil))
+          (handler-case
+              (reality-engine-lsp::ensure-source-id
+               pe
+               (reality-engine-lsp::make-source
+                :id "asset-shared" :kind "sensor" :name "conflict" :active-p t
+                :region (reality-engine-lsp::make-region :offset 0 :length 1)
+                :sensor-id "asset-shared" :last-value (list 0.1d0)
+                :last-updated (reality-engine-lsp::now-ms) :ttl-ms 30000
+                :origin "a2a.foreign.conflict" :origin-instance foreign-urn-a :foreign-origin-p t))
+            (error () (setf threw t)))
+          (assert-true threw "#285 ensure-source-id refuses local/foreign ownership conflict"))
+        ;; Frame isolation
+        (assert-equal own-uuid (reality-engine-lsp::jstring local-rec "ownerInstance" "") "#285 local frame untouched")
+        (assert-equal 1 (reality-engine-lsp::jnumber (reality-engine-lsp::jget (reality-engine-lsp::jget local-rec "frame") "continuation") "generation" 0)
+                      "#285 local frame generation untouched")
+        (assert-equal foreign-urn-a (reality-engine-lsp::jstring foreign-rec "ownerInstance" "") "#285 foreign frame ownerInstance")
+        (assert-equal preserved-inst (reality-engine-lsp::jstring (reality-engine-lsp::jget foreign-rec "frame") "instanceUuid" "")
+                      "#285 foreign frame preserved unchanged")
+        ;; Foreign ask attribution
+        (let* ((r-ask (reality-engine-lsp::a2a-handle-rpc svc foreign-hdrs-a (make-rpc "foreign-ask" "asset-ask" "k-ask" 2 preserved-inst 0.3d0 t)))
+               (ask-id (reality-engine-lsp::jstring (reality-engine-lsp::jget (cdr r-ask) "result") "askId" ""))
+               (ask (gethash ask-id (reality-engine-lsp::a2a-service-asks svc))))
+          (assert-equal 200 (car r-ask) "#285 foreign ask returns 200")
+          (assert-equal foreign-urn-a (reality-engine-lsp::jstring ask "preparer" "") "#285 ask preparer is foreign URN")
+          (assert-equal foreign-urn-a (reality-engine-lsp::jstring ask "originInstance" "") "#285 ask originInstance is foreign URN"))
+        ;; Second foreign instance isolated
+        (let* ((foreign-hdrs-b `(("A2A-Version" . "1.0")
+                                 ("A2A-Extensions" . ,reality-engine-lsp::+re-a2a-extension-uri+)
+                                 ("X-AAuth-Verified" . "true")
+                                 ("X-AAuth-Origin-Instance" . ,foreign-urn-b)))
+               (r-fb (reality-engine-lsp::a2a-handle-rpc svc foreign-hdrs-b (make-rpc "foreign-b" "asset-shared" "k-1" 12 foreign-uuid-b 0.6d0)
+                                                         :on-attributed-commit #'commit-cb)))
+          (assert-equal 200 (car r-fb) "#285 foreign B returns 200")
+          (assert-true (gethash (format nil "foreign:~a:asset-shared" foreign-uuid-b) (reality-engine-lsp::perception-engine-sources pe))
+                       "#285 foreign B source registered separately")
+          (assert-equal 0.2d0 (first (reality-engine-lsp::source-last-value (gethash foreign-src-id (reality-engine-lsp::perception-engine-sources pe))))
+                        "#285 foreign A source untouched by foreign B"))))))

@@ -518,6 +518,8 @@
   (ask-order nil)
   (tasks (make-hash-table :test #'equal))
   (task-order nil)
+  (inbound-frames (make-hash-table :test #'equal))
+  (inbound-frame-order nil)
   (sequence-counter 0)
   (dispatches-total 0)
   (decisions-allow 0)
@@ -888,7 +890,68 @@
 (defun a2a-header-ci (headers target-lower)
   (cdr (assoc target-lower headers :test (lambda (a b) (string-equal a (string b))))))
 
-(defun a2a-handle-rpc (service headers body &key on-dispatch-status on-commit-ingress)
+(defun a2a-uuid-36-p (u)
+  (and (stringp u)
+       (= (length u) 36)
+       (loop for i from 0 below 36
+             for ch = (char u i)
+             always (if (member i '(8 13 18 23))
+                        (char= ch #\-)
+                        (or (and (char>= ch #\0) (char<= ch #\9))
+                            (and (char>= ch #\a) (char<= ch #\f))
+                            (and (char>= ch #\A) (char<= ch #\F)))))))
+
+(defun a2a-resolve-origin-attribution (service headers)
+  "Resolve verified X-AAuth-Origin-Instance attribution from HEADERS.
+Returns plist (:foreign-origin-p BOOL :origin-instance STR-OR-NIL :origin-uuid STR-OR-NIL :agent-sub STR-OR-NIL :error STR-OR-NIL)."
+  (let* ((trim-chars '(#\Space #\Tab #\Return #\Newline))
+         (verified (a2a-header-ci headers "x-aauth-verified"))
+         (verified-ok (and (stringp verified)
+                           (string= (string-downcase (string-trim trim-chars verified)) "true"))))
+    (unless verified-ok
+      (return-from a2a-resolve-origin-attribution
+        (list :foreign-origin-p nil :origin-instance nil :origin-uuid nil :agent-sub nil :error nil)))
+    (let* ((sub-raw (a2a-header-ci headers "x-aauth-agent-sub"))
+           (agent-sub (and (stringp sub-raw)
+                           (let ((s (string-trim trim-chars sub-raw)))
+                             (and (plusp (length s)) s))))
+           (origin-raw (a2a-header-ci headers "x-aauth-origin-instance"))
+           (trimmed (and (stringp origin-raw) (string-trim trim-chars origin-raw))))
+      (when (or (null trimmed) (zerop (length trimmed)))
+        (return-from a2a-resolve-origin-attribution
+          (list :foreign-origin-p nil :origin-instance nil :origin-uuid nil :agent-sub agent-sub :error nil)))
+      (let* ((low (string-downcase trimmed))
+             (prefix "urn:uuid:"))
+        (unless (and (= (length low) (+ (length prefix) 36))
+                     (string= prefix low :end2 (length prefix)))
+          (return-from a2a-resolve-origin-attribution
+            (list :foreign-origin-p nil :origin-instance nil :origin-uuid nil :agent-sub agent-sub :error "invalid_origin_instance")))
+        (let ((uuid (subseq low (length prefix))))
+          (unless (a2a-uuid-36-p uuid)
+            (return-from a2a-resolve-origin-attribution
+              (list :foreign-origin-p nil :origin-instance nil :origin-uuid nil :agent-sub agent-sub :error "invalid_origin_instance")))
+          (let* ((own-raw (string-downcase (string-trim trim-chars (or (a2a-service-instance-uuid service) ""))))
+                 (own-uuid (if (and (> (length own-raw) (length prefix))
+                                    (string= prefix own-raw :end2 (length prefix)))
+                               (subseq own-raw (length prefix))
+                               own-raw)))
+            (if (string= uuid own-uuid)
+                (list :foreign-origin-p nil :origin-instance nil :origin-uuid nil :agent-sub agent-sub :error nil)
+                (list :foreign-origin-p t
+                      :origin-instance (concatenate 'string prefix uuid)
+                      :origin-uuid uuid
+                      :agent-sub agent-sub
+                      :error nil))))))))
+
+(defun a2a-inbound-frames-json (service)
+  (bt:with-lock-held ((a2a-service-lock service))
+    (let ((out (obj)))
+      (maphash (lambda (k v)
+                 (setf (gethash k out) (a2a-deep-copy v)))
+               (a2a-service-inbound-frames service))
+      out)))
+
+(defun a2a-handle-rpc (service headers body &key on-dispatch-status on-commit-ingress on-attributed-commit)
   (unless (jobject-p body)
     (return-from a2a-handle-rpc (cons 400 (a2a-jsonrpc-error +json-null+ -32600 "Invalid JSON-RPC request object"))))
   (let ((rpc-id (multiple-value-bind (v present-p) (gethash "id" body)
@@ -941,16 +1004,33 @@
                (when frame-err
                  (return-from a2a-handle-rpc
                    (cons 400 (a2a-jsonrpc-error rpc-id -32602 frame-err)))))
+             (let* ((origin-attr (a2a-resolve-origin-attribution service headers))
+                    (origin-err (getf origin-attr :error))
+                    (foreign-origin-p (getf origin-attr :foreign-origin-p))
+                    (origin-instance (getf origin-attr :origin-instance))
+                    (agent-sub (getf origin-attr :agent-sub)))
+               (when origin-err
+                 (return-from a2a-handle-rpc
+                   (cons 400 (a2a-jsonrpc-error rpc-id -32602 origin-err))))
              (let* ((ext-ctx (let ((c (jget ext "context" nil))) (if (jobject-p c) c (obj))))
                     (ext-disp (let ((d (jget ext "dispatch" nil))) (if (jobject-p d) d (obj))))
                     (session-id (or (let ((s (jstring msg "contextId" ""))) (and (plusp (length s)) s))
                                     (let ((s (jstring ext-ctx "contextId" ""))) (and (plusp (length s)) s))
                                     "default"))
+                    (audit-session-id (if foreign-origin-p
+                                          (format nil "foreign:~a:~a" origin-instance session-id)
+                                          session-id))
                     (dispatch-id (jstring ext-disp "dispatchId" ""))
                     (msg-id (jstring msg "messageId" ""))
-                    (preparer (or (let ((s (jstring ext-disp "preparer" ""))) (and (plusp (length s)) s))
-                                  (let ((s (jstring ext-disp "instanceUuid" ""))) (and (plusp (length s)) s))
-                                  (a2a-service-instance-uuid service)))
+                    (raw-preparer (jstring ext-disp "preparer" ""))
+                    (preparer (if foreign-origin-p
+                                  (if (and (plusp (length raw-preparer))
+                                           (not (string= raw-preparer (a2a-service-instance-uuid service))))
+                                      raw-preparer
+                                      origin-instance)
+                                  (or (and (plusp (length raw-preparer)) raw-preparer)
+                                      (let ((s (jstring ext-disp "instanceUuid" ""))) (and (plusp (length s)) s))
+                                      (a2a-service-instance-uuid service))))
                     (hook (let ((s (jstring ext "hook" "")))
                             (if (plusp (length s)) s "steps/userMessage")))
                     (commit-values (let ((parts (jget msg "parts" nil))
@@ -976,14 +1056,20 @@
                         (req-id (if (plusp (length msg-id)) msg-id (format nil "req-~d" seq)))
                         (clock (obj "instance" (a2a-service-instance-uuid service) "lamport" seq "step" seq))
                         (caller-obj (let ((c (jget params "caller" nil)))
-                                      (if (jobject-p c) c (obj "service" "a2a-caller"))))
-                        (eval-payload (obj "request" (obj "requestId" req-id
-                                                          "sessionId" session-id
-                                                          "nonce" (jstring msg "nonce" "")
-                                                          "timestampMs" (or (jnumber msg "timestampMs" nil) (now-ms)))
-                                           "caller" caller-obj
-                                           "extension" ext
-                                           "message" msg)))
+                                      (if (jobject-p c) (a2a-deep-copy c) (obj "service" "a2a-caller"))))
+                        (eval-payload (progn
+                                        (when foreign-origin-p
+                                          (setf (gethash "originInstance" caller-obj) origin-instance
+                                                (gethash "foreignOrigin" caller-obj) (json-bool t))
+                                          (when agent-sub
+                                            (setf (gethash "agentSub" caller-obj) agent-sub)))
+                                        (obj "request" (obj "requestId" req-id
+                                                            "sessionId" session-id
+                                                            "nonce" (jstring msg "nonce" "")
+                                                            "timestampMs" (or (jnumber msg "timestampMs" nil) (now-ms)))
+                                             "caller" caller-obj
+                                             "extension" ext
+                                             "message" msg))))
                    (setf decision (a2a-evaluate-policy (a2a-service-policy service)
                                                        hook
                                                        eval-payload
@@ -991,7 +1077,7 @@
                                                        :replay-cache (a2a-service-replay-cache service)
                                                        :now-ms (now-ms)))
                    (incf (a2a-service-ingress-total service))
-                   (setf audit-entry (a2a-append-session-audit-locked service session-id hook eval-payload decision clock))
+                   (setf audit-entry (a2a-append-session-audit-locked service audit-session-id hook eval-payload decision clock))
                    (setf disposition (jstring decision "disposition" "deny"))
                    (a2a-record-disposition-metric-locked service disposition)
                    (when (and (string= disposition "allow") commit-values)
@@ -1010,7 +1096,7 @@
                                                                   :clock c-clock
                                                                   :replay-cache (a2a-service-replay-cache service)
                                                                   :now-ms (now-ms)))
-                       (setf audit-entry (a2a-append-session-audit-locked service session-id "steps/memoryStore"
+                       (setf audit-entry (a2a-append-session-audit-locked service audit-session-id "steps/memoryStore"
                                                                           c-payload commit-decision c-clock))
                        (let ((c-disp (jstring commit-decision "disposition" "deny")))
                          (a2a-record-disposition-metric-locked service c-disp)
@@ -1021,16 +1107,19 @@
                              (incf (a2a-service-commits-denied service))))))
                    (when (string= disposition "ask")
                      (setf ask-id (format nil "ask-~d" seq))
-                     (setf (gethash ask-id (a2a-service-asks service))
-                           (obj "askId" ask-id
-                                "dispatchId" eff-dispatch-id
-                                "sessionId" session-id
-                                "hook" hook
-                                "reason" (jget decision "reason" "")
-                                "requestHash" (jget audit-entry "requestHash")
-                                "policyDigest" (jget decision "policyDigest")
-                                "preparer" preparer
-                                "status" "pending"))
+                     (let ((ask-obj (obj "askId" ask-id
+                                         "dispatchId" eff-dispatch-id
+                                         "sessionId" session-id
+                                         "hook" hook
+                                         "reason" (jget decision "reason" "")
+                                         "requestHash" (jget audit-entry "requestHash")
+                                         "policyDigest" (jget decision "policyDigest")
+                                         "preparer" preparer
+                                         "status" "pending")))
+                       (when foreign-origin-p
+                         (setf (gethash "originInstance" ask-obj) origin-instance
+                               (gethash "foreignOrigin" ask-obj) (json-bool t)))
+                       (setf (gethash ask-id (a2a-service-asks service)) ask-obj))
                      (push ask-id (a2a-service-ask-order service))
                      (when (> (length (a2a-service-ask-order service)) 256)
                        (let ((old (car (last (a2a-service-ask-order service)))))
@@ -1048,13 +1137,40 @@
                                                                                              "disposition" disposition
                                                                                              "committed" (json-bool committed-p))))
                                                                "metadata" (obj +re-a2a-extension-uri+ ext))))))
+                     (when foreign-origin-p
+                       (setf (gethash "originInstance" task-obj) origin-instance
+                             (gethash "foreignOrigin" task-obj) (json-bool t)))
                      (setf (gethash task-id (a2a-service-tasks service)) task-obj)
                      (push task-id (a2a-service-task-order service))
                      (when (> (length (a2a-service-task-order service)) 256)
                        (let ((old (car (last (a2a-service-task-order service)))))
                          (setf (a2a-service-task-order service) (butlast (a2a-service-task-order service)))
                          (remhash old (a2a-service-tasks service))))
-                     (setf task-copy (a2a-deep-copy task-obj)))))
+                     (setf task-copy (a2a-deep-copy task-obj)))
+                   (when (and (not (string= disposition "deny"))
+                              (jobject-p (jget ext "frame" nil)))
+                     (let* ((frame-obj (jget ext "frame" nil))
+                            (asset-id (jstring frame-obj "assetId" ""))
+                            (cont (jget frame-obj "continuation" nil))
+                            (cont-id (if (jobject-p cont) (jstring cont "continuationId" "") ""))
+                            (frame-key (if foreign-origin-p
+                                           (format nil "foreign:~a:~a:~a" origin-instance asset-id cont-id)
+                                           (format nil "local:~a:~a" asset-id cont-id)))
+                            (frame-rec (obj "ownerInstance" (if foreign-origin-p origin-instance (a2a-service-instance-uuid service))
+                                            "foreignOrigin" (json-bool foreign-origin-p)
+                                            "taskId" task-id
+                                            "dispatchId" eff-dispatch-id
+                                            "sessionId" session-id
+                                            "frame" (a2a-deep-copy frame-obj))))
+                       (when foreign-origin-p
+                         (setf (gethash "originInstance" frame-rec) origin-instance))
+                       (unless (gethash frame-key (a2a-service-inbound-frames service))
+                         (push frame-key (a2a-service-inbound-frame-order service)))
+                       (setf (gethash frame-key (a2a-service-inbound-frames service)) frame-rec)
+                       (when (> (length (a2a-service-inbound-frame-order service)) 256)
+                         (let ((old (car (last (a2a-service-inbound-frame-order service)))))
+                           (setf (a2a-service-inbound-frame-order service) (butlast (a2a-service-inbound-frame-order service)))
+                           (remhash old (a2a-service-inbound-frames service))))))))
                (cond
                  ((string= disposition "deny")
                   (cons 403 (a2a-jsonrpc-error rpc-id -32001 "Policy denied request"
@@ -1062,21 +1178,30 @@
                  ((string= disposition "ask")
                   (when (and on-dispatch-status (plusp (length dispatch-id)))
                     (funcall on-dispatch-status dispatch-id "parked"))
-                  (cons 200 (a2a-jsonrpc-ok rpc-id
-                                            (obj "task" task-copy
-                                                 "askId" ask-id
-                                                 "decision" decision
-                                                 "audit" audit-entry))))
+                  (let ((ask-res (obj "task" task-copy
+                                      "askId" ask-id
+                                      "decision" decision
+                                      "audit" audit-entry)))
+                    (when foreign-origin-p
+                      (setf (gethash "originInstance" ask-res) origin-instance
+                            (gethash "foreignOrigin" ask-res) (json-bool t)))
+                    (cons 200 (a2a-jsonrpc-ok rpc-id ask-res))))
                  (t
-                  (when (and committed-p on-commit-ingress commit-values)
-                    (funcall on-commit-ingress commit-values ext))
+                  (when (and committed-p commit-values)
+                    (when on-commit-ingress
+                      (funcall on-commit-ingress commit-values ext))
+                    (when on-attributed-commit
+                      (funcall on-attributed-commit commit-values ext origin-attr)))
                   (let ((res (obj "task" task-copy
                                   "decision" decision
                                   "audit" audit-entry
                                   "committed" (json-bool committed-p))))
                     (when commit-decision
                       (setf (gethash "commitDecision" res) commit-decision))
-                    (cons 200 (a2a-jsonrpc-ok rpc-id res)))))))))))))
+                    (when foreign-origin-p
+                      (setf (gethash "originInstance" res) origin-instance
+                            (gethash "foreignOrigin" res) (json-bool t)))
+                    (cons 200 (a2a-jsonrpc-ok rpc-id res))))))))))))))
 
 (defun a2a-dispatch-a2a (service request &key transport on-dispatch-status)
   "Every call counts once in dispatchesTotal and once in exactly one outcome,
