@@ -2239,6 +2239,16 @@ entry point, and plain decimals still parse."
     (assert-true (handler-case (progn (reality-engine-lsp::parse-float payload) nil) (error () t))
                  "CLI parse-float refuses #.")
     (assert-equal 1.5d0 (reality-engine-lsp::parse-float "1.5") "CLI parse-float still parses")
+    (let ((read-eval-during-parse :unset))
+      ;; parse-json binds *read-eval* nil around YASON, which READs number tokens.
+      (let ((original (fdefinition 'yason:parse)))
+        (setf (fdefinition 'yason:parse)
+              (lambda (&rest args) (setf read-eval-during-parse *read-eval*) (apply original args)))
+        (unwind-protect
+             (assert-true (equalp (reality-engine-lsp::parse-json "[1.25, -3e2]") #(1.25d0 -300.0d0))
+                          "JSON numbers still parse")
+          (setf (fdefinition 'yason:parse) original)))
+      (assert-true (null read-eval-during-parse) "parse-json reads numbers with *read-eval* off"))
     (assert-true (null *lsp-289-evaluated*) "no #. form was evaluated")))
 
 (defun test-in-pe-commit-caused-by ()

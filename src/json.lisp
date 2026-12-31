@@ -110,7 +110,11 @@ Strings are vectors too and must not be walked."
   (let ((yason:*parse-object-as* :hash-table)
         (yason:*parse-json-arrays-as-vectors* t)
         ;; Keep false distinguishable from null; normalized immediately below.
-        (yason:*parse-json-booleans-as-symbols* t))
+        (yason:*parse-json-booleans-as-symbols* t)
+        ;; YASON reads each number token with READ-FROM-STRING. Its tokenizer
+        ;; admits only number characters, but nothing from outside the process
+        ;; is READ with evaluation on (#289).
+        (*read-eval* nil))
     (if (or (null text) (string= text ""))
         (obj)
         (normalize-json-booleans (yason:parse text)))))
