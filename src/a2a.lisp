@@ -859,9 +859,22 @@
                     (return-from a2a-contains-compact-jwt-p t)))))))))
     nil))
 
+(defun a2a-ascii-downcase (s)
+  "Fold ASCII A-Z to a-z only; leave all non-ASCII codepoints untouched (CI#1270)."
+  (let* ((n (length s))
+         (out (make-string n)))
+    (loop for i from 0 below n do
+      (let* ((ch (char s i))
+             (code (char-code ch)))
+        (setf (char out i)
+              (if (<= 65 code 90)
+                  (code-char (+ code 32))
+                  ch))))
+    out))
+
 (defun a2a-string-leaks-credential-p (s)
   (or (a2a-contains-compact-jwt-p s)
-      (let ((low (string-downcase s)))
+      (let ((low (a2a-ascii-downcase s)))
         (or (search "bearer " low)
             (search "sig=jwt;" low)))))
 
@@ -877,7 +890,7 @@
          (when (and has-kty has-d)
            (return-from a2a-contains-forbidden-token-key-p t))))
      (maphash (lambda (k v)
-                (let ((kl (string-downcase k)))
+                (let ((kl (a2a-ascii-downcase k)))
                   (when (or (member kl *a2a-forbidden-extension-keys* :test #'string=)
                             (a2a-contains-forbidden-token-key-p v))
                     (return-from a2a-contains-forbidden-token-key-p t))))
