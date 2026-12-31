@@ -2333,6 +2333,19 @@ PEs: all engines must send or omit `format` identically for a model
          (family (if colon (subseq model 0 colon) model)))
     (not (member family *ollama-no-structured-output-models* :test #'string=))))
 
+(defun committed-completion (state body)
+  "Commit a provider completion through the completions path and return its
+reply body. `ingest-completion' answers the body on success and (status . body)
+when it refuses; a refused pair went into the dispatch reply as it was, which
+the encoder cannot write, and the record was marked delivered. A refused commit
+now fails the dispatch, as on C++ (RealityEngine_CI#916, LSP#213)."
+  (let ((result (ingest-completion state body)))
+    (if (consp result)
+        (if (<= 200 (car result) 299)
+            (cdr result)
+            (error "completion ingest failed: ~a" (json-stringify (cdr result))))
+        result)))
+
 (defun dispatch-ollama (state body)
   (let* ((id (or (jstring body "dispatchId" nil) (jstring body "id" nil)))
          (record (and id (lookup-dispatch-record state id))))
@@ -2374,13 +2387,22 @@ PEs: all engines must send or omit `format` identically for a model
                                             :method :post
                                             :payload payload))
           (setf content (or (jstring (jget response "message") "content" nil) ""))
-          (setf values (completion-values-from-content content mapping))
-          (setf completion (ingest-completion
+          ;; The caller's values when given, as C++, Rust and Go take them;
+          ;; else what the reply's content carries for the mapping.
+          (setf values (if (jarray-present-p body "values")
+                           (validate-completion-values-array (jget body "values"))
+                           (completion-values-from-content content mapping)))
+          (setf completion (committed-completion
                             state
                             (obj "provider" "ollama"
                                  "agent" (jstring record "target" "ollama")
                                  "sourceMappingId" mapping-id
-                                 "correlationId" id
+                                 ;; dispatchId names the record, so the completion is
+                                 ;; caused by it; correlationId is the record's own
+                                 ;; (RealityEngine_CI#916, LSP#213).
+                                 "dispatchId" id
+                                 "correlationId" (jstring record "correlationId" "")
+                                 "envelopeId" (jstring record "envelopeId" "")
                                  "values" values)))
           (update-dispatch-record state id (obj "status" "delivered"
                                                 "adapter" "ollama"
@@ -2495,13 +2517,22 @@ PEs: all engines must send or omit `format` identically for a model
                           :headers (openai-auth-headers state)))
           (assert-openai-response-ready response)
           (setf content (openai-response-text response))
-          (setf values (completion-values-from-content content mapping))
-          (setf completion (ingest-completion
+          ;; The caller's values when given, as C++, Rust and Go take them;
+          ;; else what the reply's content carries for the mapping.
+          (setf values (if (jarray-present-p body "values")
+                           (validate-completion-values-array (jget body "values"))
+                           (completion-values-from-content content mapping)))
+          (setf completion (committed-completion
                             state
                             (obj "provider" "openai"
                                  "agent" (jstring record "target" "openai")
                                  "sourceMappingId" mapping-id
-                                 "correlationId" id
+                                 ;; dispatchId names the record, so the completion is
+                                 ;; caused by it; correlationId is the record's own
+                                 ;; (RealityEngine_CI#916, LSP#213).
+                                 "dispatchId" id
+                                 "correlationId" (jstring record "correlationId" "")
+                                 "envelopeId" (jstring record "envelopeId" "")
                                  "completionId" (or (jstring response "id" nil) +json-null+)
                                  "values" values)))
           (update-dispatch-record state id (obj "status" "delivered"

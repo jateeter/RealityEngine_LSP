@@ -2202,6 +2202,48 @@ the file; nothing read from inside it."
                   "no parameter changes nothing")))
 
 ;; SURFACE_SPEC.md § Integrations (RealityEngine_CI#692, #693;
+;; A completion the PE commits itself, from its own Ollama or OpenAI dispatch,
+;; is caused by the dispatch record it completes (RealityEngine_CI#916,
+;; RealityEngine_LSP#213). The commit sent the dispatch id as correlationId and
+;; no dispatchId, so causedBy was null. The caller's values are taken when
+;; given, as on C++, Rust and Go. The provider call is stubbed, so no model is
+;; needed.
+(defun test-in-pe-commit-caused-by ()
+  (let* ((state (reality-engine-lsp::make-perception-state-from-config
+                 :dimension 16 :reality-url "https://localhost:3299"
+                 :localai-url "https://localhost:8000"
+                 :localai-machine-dir "../localAIStack/data/machines"))
+         (clock (reality-engine-lsp::pe-event-clock))
+         (record (reality-engine-lsp::obj "id" "dispatch-1" "status" "recorded" "target" "nurse"
+                                          "correlationId" "c-1" "envelopeId" "e-1" "attempts" 0
+                                          "envelope" (reality-engine-lsp::obj) "clock" clock))
+         (original (fdefinition 'reality-engine-lsp::http-request-json)))
+    (setf (gethash "risk" (reality-engine-lsp::perception-state-source-mappings state))
+          (reality-engine-lsp::obj "sensorId" "agent.nurse.completion"
+                                   "region" (reality-engine-lsp::obj "offset" 0 "length" 1)
+                                   "extract" (reality-engine-lsp::obj "type" "json" "pointers" (vector "/risk"))))
+    (push record (reality-engine-lsp::perception-state-dispatch-ledger state))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'reality-engine-lsp::http-request-json)
+                 (lambda (url &key method payload headers timeout)
+                   (declare (ignore method payload headers timeout))
+                   (if (search "/responses" url)
+                       (reality-engine-lsp::obj "id" "resp_1" "status" "completed" "output_text" "{\"risk\": 8}")
+                       (reality-engine-lsp::obj "created_at" "2026-12-30T00:00:00Z"
+                                                "message" (reality-engine-lsp::obj "content" "{\"risk\": 3}")))))
+           (dolist (dispatch (list #'reality-engine-lsp::dispatch-ollama #'reality-engine-lsp::dispatch-openai))
+             (let* ((reply (funcall dispatch state (reality-engine-lsp::obj "dispatchId" "dispatch-1"
+                                                                            "sourceMappingId" "risk"
+                                                                            "values" (vector 0.5))))
+                    (completion (reality-engine-lsp::jget (reality-engine-lsp::jget reply "completion") "completion")))
+               (assert-true (reality-engine-lsp::jbool reply "success" nil) "in-PE dispatch succeeds")
+               (assert-true (stringp (reality-engine-lsp::json-stringify reply)) "the dispatch reply encodes")
+               (assert-equal (reality-engine-lsp::json-stringify clock)
+                             (reality-engine-lsp::json-stringify (reality-engine-lsp::jget completion "causedBy"))
+                             "in-PE completion causedBy is the dispatch record's clock"))))
+      (setf (fdefinition 'reality-engine-lsp::http-request-json) original))))
+
 ;; RealityEngine_LSP#179, #180): the OpenAI route defaults to the local LLM, the
 ;; key is optional, and nemotron-3-nano gets no text.format but the completion
 ;; contract in its instructions.
@@ -2443,6 +2485,7 @@ comparator names, and what a load does with any other\"."
   (test-json-list-is-a-file-catalog)
   (test-threshold-round-trip)
   (test-openai-route-local-default)
+  (test-in-pe-commit-caused-by)
   (test-engine-controls-sorted)
   (test-mqtt-client-keepalive-and-reconnect)
   (uiop:symbol-call '#:reality-engine-lsp.tests '#:test-clone-space)
