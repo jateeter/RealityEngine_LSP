@@ -1445,44 +1445,6 @@ dispatch_triggers and TS Dispatcher.onStep: drop ops without governance
     ((stringp value) (decimal-string-number value))
     (t :invalid)))
 
-(defun decimal-string-p (text)
-  "TEXT is a plain decimal: [+-] digits [. digits] [e|E [+-] digits], with at
-least one digit before the exponent."
-  (let ((i 0) (n (length text)) (digits 0))
-    (flet ((peek () (and (< i n) (char text i)))
-           (run () (loop while (and (< i n) (digit-char-p (char text i))) do (incf i) (incf digits))))
-      (when (member (peek) '(#\+ #\-)) (incf i))
-      (run)
-      (when (eql (peek) #\.) (incf i) (run))
-      (when (zerop digits) (return-from decimal-string-p nil))
-      (when (member (peek) '(#\e #\E))
-        (incf i)
-        (when (member (peek) '(#\+ #\-)) (incf i))
-        (let ((start i))
-          (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
-          (when (= i start) (return-from decimal-string-p nil))))
-      (= i n))))
-
-(defun decimal-string-number (value)
-  "A number from a completion value's string, as C++'s strtod reads it (leading
-whitespace allowed, the rest a finite decimal), else :invalid. The string is
-checked character by character before the reader sees it, and the reader runs
-with *read-eval* off: this used READ-FROM-STRING on the raw string, so a value
-of \"#.(form)\" was evaluated (RealityEngine_CI#916 review)."
-  (let ((text (string-left-trim '(#\Space #\Tab #\Newline #\Return #\Page) value)))
-    (if (decimal-string-p text)
-        (handler-case
-            (let ((*read-eval* nil)
-                  (*read-base* 10)
-                  (*read-default-float-format* 'double-float))
-              (let ((parsed (read-from-string
-                             ;; The reader takes "5." as an integer and "1e3" as a float, as wanted;
-                             ;; an exponent on an integer needs the float format named.
-                             (substitute #\d #\E (substitute #\d #\e text)))))
-                (if (realp parsed) (coerce parsed 'double-float) :invalid)))
-          (error () :invalid))
-        :invalid)))
-
 (defun validate-completion-values-array (values)
   (unless (jarray-p values)
     (error "provider completion values must be an array"))

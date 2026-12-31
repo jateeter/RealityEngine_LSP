@@ -1949,10 +1949,8 @@ runtime=runtime-tag so a single scrape target identifies the source runtime."
 (defun parse-comma-values (value)
   (remove nil
           (mapcar (lambda (part)
-                    (handler-case
-                        (let ((parsed (read-from-string part)))
-                          (when (numberp parsed) parsed))
-                      (error () nil)))
+                    (let ((n (trimmed-decimal-number part)))
+                      (unless (eq n :invalid) n)))
                   (split-string (or value "") #\,))))
 
 (defun compact-query-p (query)
