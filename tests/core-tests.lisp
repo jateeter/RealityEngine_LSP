@@ -2264,10 +2264,17 @@ the file; nothing read from inside it."
                  (assert-true (not (reality-engine-lsp::jbool reply "completionCommitted" t)) "an opted-out dispatch commits nothing")
                  (assert-equal "null" (reality-engine-lsp::json-stringify (reality-engine-lsp::jget reply "completion"))
                                "an opted-out dispatch has no completion")))
-             ;; values that are not an array are not the caller's: the content is read, as on C++.
-             (let ((reply (funcall dispatch state (reality-engine-lsp::obj "dispatchId" "dispatch-1" "sourceMappingId" "risk"
-                                                                           "values" "0.5"))))
-               (assert-true (reality-engine-lsp::jbool reply "success" nil) "a string values reads the content"))
+             ;; values that are not an array (a string, JSON null) are not the caller's:
+             ;; the provider's content is read and committed, as on C++.
+             (dolist (not-an-array (list "0.5" nil))
+               (let* ((reply (funcall dispatch state (reality-engine-lsp::obj "dispatchId" "dispatch-1" "sourceMappingId" "risk"
+                                                                              "values" not-an-array)))
+                      (written (reality-engine-lsp::jget
+                                (reality-engine-lsp::jget (reality-engine-lsp::jget (reality-engine-lsp::jget reply "completion") "signal")
+                                                          "source")
+                                "lastValue")))
+                 (assert-true (reality-engine-lsp::jbool reply "success" nil) "a non-array values reads the content")
+                 (assert-true (plusp (length written)) "the provider's values are committed, not an empty set")))
              ;; A refused commit fails the dispatch instead of reading as delivered.
              (let ((ingest (fdefinition 'reality-engine-lsp::ingest-completion)))
                (unwind-protect

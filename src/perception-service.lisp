@@ -2369,7 +2369,9 @@ PEs: all engines must send or omit `format` identically for a model
 vector too, and JARRAY-P takes it for one, but C++ reads the caller's values
 only when they are an array and the reply's content otherwise (#916 review)."
   (let ((values (jget body "values" :missing)))
-    (and (not (eq values :missing)) (not (stringp values)) (jarray-p values))))
+    ;; JSON null parses as NIL, which is a list, so it is excluded by name; an
+    ;; empty array parses as an empty vector and stays the caller's.
+    (and (not (eq values :missing)) values (not (stringp values)) (jarray-p values))))
 
 (defun committed-completion (state body)
   "Commit a provider completion through the completions path and return its
