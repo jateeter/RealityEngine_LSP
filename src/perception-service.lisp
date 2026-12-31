@@ -1442,15 +1442,46 @@ dispatch_triggers and TS Dispatcher.onStep: drop ops without governance
     ((numberp value) (coerce value 'double-float))
     ((eq value t) 1.0d0)
     ((eq value +json-false+) 0.0d0)
-    ((stringp value)
-     (handler-case
-         (let ((*read-default-float-format* 'double-float))
-           (multiple-value-bind (parsed pos) (read-from-string value)
-             (if (and (= pos (length value)) (realp parsed))
-                 (coerce parsed 'double-float)
-                 :invalid)))
-       (error () :invalid)))
+    ((stringp value) (decimal-string-number value))
     (t :invalid)))
+
+(defun decimal-string-p (text)
+  "TEXT is a plain decimal: [+-] digits [. digits] [e|E [+-] digits], with at
+least one digit before the exponent."
+  (let ((i 0) (n (length text)) (digits 0))
+    (flet ((peek () (and (< i n) (char text i)))
+           (run () (loop while (and (< i n) (digit-char-p (char text i))) do (incf i) (incf digits))))
+      (when (member (peek) '(#\+ #\-)) (incf i))
+      (run)
+      (when (eql (peek) #\.) (incf i) (run))
+      (when (zerop digits) (return-from decimal-string-p nil))
+      (when (member (peek) '(#\e #\E))
+        (incf i)
+        (when (member (peek) '(#\+ #\-)) (incf i))
+        (let ((start i))
+          (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
+          (when (= i start) (return-from decimal-string-p nil))))
+      (= i n))))
+
+(defun decimal-string-number (value)
+  "A number from a completion value's string, as C++'s strtod reads it (leading
+whitespace allowed, the rest a finite decimal), else :invalid. The string is
+checked character by character before the reader sees it, and the reader runs
+with *read-eval* off: this used READ-FROM-STRING on the raw string, so a value
+of \"#.(form)\" was evaluated (RealityEngine_CI#916 review)."
+  (let ((text (string-left-trim '(#\Space #\Tab #\Newline #\Return #\Page) value)))
+    (if (decimal-string-p text)
+        (handler-case
+            (let ((*read-eval* nil)
+                  (*read-base* 10)
+                  (*read-default-float-format* 'double-float))
+              (let ((parsed (read-from-string
+                             ;; The reader takes "5." as an integer and "1e3" as a float, as wanted;
+                             ;; an exponent on an integer needs the float format named.
+                             (substitute #\d #\E (substitute #\d #\e text)))))
+                (if (realp parsed) (coerce parsed 'double-float) :invalid)))
+          (error () :invalid))
+        :invalid)))
 
 (defun validate-completion-values-array (values)
   (unless (jarray-p values)
@@ -2333,6 +2364,28 @@ PEs: all engines must send or omit `format` identically for a model
          (family (if colon (subseq model 0 colon) model)))
     (not (member family *ollama-no-structured-output-models* :test #'string=))))
 
+(defun caller-values-p (body)
+  "BODY carries its own completion values: a JSON array. A Lisp string is a
+vector too, and JARRAY-P takes it for one, but C++ reads the caller's values
+only when they are an array and the reply's content otherwise (#916 review)."
+  (let ((values (jget body "values" :missing)))
+    ;; JSON null parses as NIL, which is a list, so it is excluded by name; an
+    ;; empty array parses as an empty vector and stays the caller's.
+    (and (not (eq values :missing)) values (not (stringp values)) (jarray-p values))))
+
+(defun committed-completion (state body)
+  "Commit a provider completion through the completions path and return its
+reply body. `ingest-completion' answers the body on success and (status . body)
+when it refuses; a refused pair went into the dispatch reply as it was, which
+the encoder cannot write, and the record was marked delivered. A refused commit
+now fails the dispatch, as on C++ (RealityEngine_CI#916, LSP#213)."
+  (let ((result (ingest-completion state body)))
+    (if (consp result)
+        (if (<= 200 (car result) 299)
+            (cdr result)
+            (error "completion ingest failed: ~a" (json-stringify (cdr result))))
+        result)))
+
 (defun dispatch-ollama (state body)
   (let* ((id (or (jstring body "dispatchId" nil) (jstring body "id" nil)))
          (record (and id (lookup-dispatch-record state id))))
@@ -2344,6 +2397,10 @@ PEs: all engines must send or omit `format` identically for a model
                (mapping-id (or (jstring body "sourceMappingId" nil)
                                (perception-state-ollama-completion-source-mapping-id state)))
                (mapping (and mapping-id (source-mapping-by-id state mapping-id)))
+               ;; As C++: commit only when asked (the default) and a mapping names
+               ;; where the values go (RealityEngine_CI#916 review).
+               (commit-p (and mapping-id (plusp (length mapping-id))
+                              (jbool body "commitCompletion" t)))
                (supports-structured (ollama-model-supports-structured-output-p model))
                (send-format (and mapping (jbool body "formatJson" supports-structured)))
                (payload (obj "model" model
@@ -2361,7 +2418,7 @@ PEs: all engines must send or omit `format` identically for a model
                (content "")
                (values nil)
                (completion +json-null+))
-          (when (and mapping-id (not mapping))
+          (when (and mapping-id (plusp (length mapping-id)) (not mapping))
             (error "Unknown sourceMappingId \"~a\"" mapping-id))
           (when send-format
             (setf (jget payload "format") (completion-schema-for-mapping mapping)))
@@ -2374,27 +2431,37 @@ PEs: all engines must send or omit `format` identically for a model
                                             :method :post
                                             :payload payload))
           (setf content (or (jstring (jget response "message") "content" nil) ""))
-          (setf values (completion-values-from-content content mapping))
-          (setf completion (ingest-completion
+          ;; The caller's values when given, as C++, Rust and Go take them;
+          ;; else what the reply's content carries for the mapping.
+          (when commit-p
+           (setf values (if (caller-values-p body)
+                           (validate-completion-values-array (jget body "values"))
+                           (completion-values-from-content content mapping)))
+           (setf completion (committed-completion
                             state
                             (obj "provider" "ollama"
                                  "agent" (jstring record "target" "ollama")
                                  "sourceMappingId" mapping-id
-                                 "correlationId" id
-                                 "values" values)))
+                                 ;; dispatchId names the record, so the completion is
+                                 ;; caused by it; correlationId is the record's own
+                                 ;; (RealityEngine_CI#916, LSP#213).
+                                 "dispatchId" id
+                                 "correlationId" (jstring record "correlationId" "")
+                                 "envelopeId" (jstring record "envelopeId" "")
+                                 "values" values))))
           (update-dispatch-record state id (obj "status" "delivered"
                                                 "adapter" "ollama"
                                                 "provider" "ollama"
                                                 "externalRunId" (or (jstring response "created_at" nil)
                                                                     (make-id "ollama-run"))
                                                 "providerReceipt" (obj "model" model
-                                                                       "completionCommitted" t)))
+                                                                       "completionCommitted" (if commit-p t +json-false+))))
           (obj "success" t
                "dispatchId" id
                "provider" "ollama"
                "model" model
                "response" response
-               "completionCommitted" t
+               "completionCommitted" (if commit-p t +json-false+)
                "completion" completion
                "receipt" (obj "provider" "ollama"
                               "adapter" "ollama"
@@ -2402,7 +2469,7 @@ PEs: all engines must send or omit `format` identically for a model
                               "externalRunId" (or (jstring response "created_at" nil)
                                                   (make-id "ollama-run"))
                               "providerReceipt" (obj "model" model
-                                                     "completionCommitted" t))))
+                                                     "completionCommitted" (if commit-p t +json-false+)))))
       (error (condition)
         (update-dispatch-record state id (obj "status" "failed"
                                               "adapter" "ollama"
@@ -2480,12 +2547,16 @@ PEs: all engines must send or omit `format` identically for a model
                (mapping-id (or (jstring body "sourceMappingId" nil)
                                (perception-state-openai-completion-source-mapping-id state)))
                (mapping (and mapping-id (source-mapping-by-id state mapping-id)))
+               ;; As C++: commit only when asked (the default) and a mapping names
+               ;; where the values go (RealityEngine_CI#916 review).
+               (commit-p (and mapping-id (plusp (length mapping-id))
+                              (jbool body "commitCompletion" t)))
                (payload nil)
                (response nil)
                (content "")
                (values nil)
                (completion +json-null+))
-          (when (and mapping-id (not mapping))
+          (when (and mapping-id (plusp (length mapping-id)) (not mapping))
             (error "Unknown sourceMappingId \"~a\"" mapping-id))
           (setf payload (build-openai-payload record body model mapping))
           (setf response (http-request-json
@@ -2495,28 +2566,38 @@ PEs: all engines must send or omit `format` identically for a model
                           :headers (openai-auth-headers state)))
           (assert-openai-response-ready response)
           (setf content (openai-response-text response))
-          (setf values (completion-values-from-content content mapping))
-          (setf completion (ingest-completion
+          ;; The caller's values when given, as C++, Rust and Go take them;
+          ;; else what the reply's content carries for the mapping.
+          (when commit-p
+           (setf values (if (caller-values-p body)
+                           (validate-completion-values-array (jget body "values"))
+                           (completion-values-from-content content mapping)))
+           (setf completion (committed-completion
                             state
                             (obj "provider" "openai"
                                  "agent" (jstring record "target" "openai")
                                  "sourceMappingId" mapping-id
-                                 "correlationId" id
+                                 ;; dispatchId names the record, so the completion is
+                                 ;; caused by it; correlationId is the record's own
+                                 ;; (RealityEngine_CI#916, LSP#213).
+                                 "dispatchId" id
+                                 "correlationId" (jstring record "correlationId" "")
+                                 "envelopeId" (jstring record "envelopeId" "")
                                  "completionId" (or (jstring response "id" nil) +json-null+)
-                                 "values" values)))
+                                 "values" values))))
           (update-dispatch-record state id (obj "status" "delivered"
                                                 "adapter" "openai"
                                                 "provider" "openai"
                                                 "externalRunId" (or (jstring response "id" nil)
                                                                     (make-id "openai-run"))
                                                 "providerReceipt" (obj "model" model
-                                                                       "completionCommitted" t)))
+                                                                       "completionCommitted" (if commit-p t +json-false+))))
           (obj "success" t
                "dispatchId" id
                "provider" "openai"
                "model" model
                "response" response
-               "completionCommitted" t
+               "completionCommitted" (if commit-p t +json-false+)
                "completion" completion
                "receipt" (obj "provider" "openai"
                               "adapter" "openai"
@@ -2524,7 +2605,7 @@ PEs: all engines must send or omit `format` identically for a model
                               "externalRunId" (or (jstring response "id" nil)
                                                   (make-id "openai-run"))
                               "providerReceipt" (obj "model" model
-                                                     "completionCommitted" t))))
+                                                     "completionCommitted" (if commit-p t +json-false+)))))
       (error (condition)
         (update-dispatch-record state id (obj "status" "failed"
                                               "adapter" "openai"

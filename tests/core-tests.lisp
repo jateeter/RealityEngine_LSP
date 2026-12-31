@@ -2202,6 +2202,100 @@ the file; nothing read from inside it."
                   "no parameter changes nothing")))
 
 ;; SURFACE_SPEC.md § Integrations (RealityEngine_CI#692, #693;
+;; A completion the PE commits itself, from its own Ollama or OpenAI dispatch,
+;; is caused by the dispatch record it completes (RealityEngine_CI#916,
+;; RealityEngine_LSP#213). The commit sent the dispatch id as correlationId and
+;; no dispatchId, so causedBy was null. The caller's values are taken when
+;; given, as on C++, Rust and Go. The provider call is stubbed, so no model is
+;; needed.
+(defun test-in-pe-commit-caused-by ()
+  (let* ((state (reality-engine-lsp::make-perception-state-from-config
+                 :dimension 16 :reality-url "https://localhost:3299"
+                 :localai-url "https://localhost:8000"
+                 :localai-machine-dir "../localAIStack/data/machines"))
+         (clock (reality-engine-lsp::pe-event-clock))
+         (record (reality-engine-lsp::obj "id" "dispatch-1" "status" "recorded" "target" "nurse"
+                                          "correlationId" "c-1" "envelopeId" "e-1" "attempts" 0
+                                          "envelope" (reality-engine-lsp::obj) "clock" clock))
+         (original (fdefinition 'reality-engine-lsp::http-request-json)))
+    (setf (gethash "risk" (reality-engine-lsp::perception-state-source-mappings state))
+          (reality-engine-lsp::obj "sensorId" "agent.nurse.completion"
+                                   "region" (reality-engine-lsp::obj "offset" 0 "length" 1)
+                                   "extract" (reality-engine-lsp::obj "type" "json" "pointers" (vector "/risk"))))
+    (push record (reality-engine-lsp::perception-state-dispatch-ledger state))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'reality-engine-lsp::http-request-json)
+                 (lambda (url &key method payload headers timeout)
+                   (declare (ignore method payload headers timeout))
+                   (if (search "/responses" url)
+                       (reality-engine-lsp::obj "id" "resp_1" "status" "completed" "output_text" "{\"risk\": 8}")
+                       (reality-engine-lsp::obj "created_at" "2026-12-30T00:00:00Z"
+                                                "message" (reality-engine-lsp::obj "content" "{\"risk\": 3}")))))
+           (dolist (dispatch (list #'reality-engine-lsp::dispatch-ollama #'reality-engine-lsp::dispatch-openai))
+             (let* ((reply (funcall dispatch state (reality-engine-lsp::obj "dispatchId" "dispatch-1"
+                                                                            "sourceMappingId" "risk"
+                                                                            "values" (vector 0.5))))
+                    (completion (reality-engine-lsp::jget (reality-engine-lsp::jget reply "completion") "completion")))
+               (assert-true (reality-engine-lsp::jbool reply "success" nil) "in-PE dispatch succeeds")
+               (assert-true (stringp (reality-engine-lsp::json-stringify reply)) "the dispatch reply encodes")
+               (assert-equal (reality-engine-lsp::json-stringify clock)
+                             (reality-engine-lsp::json-stringify (reality-engine-lsp::jget completion "causedBy"))
+                             "in-PE completion causedBy is the dispatch record's clock")
+               (assert-equal "c-1" (reality-engine-lsp::jstring completion "correlationId" nil)
+                             "the commit carries the record's correlationId, not the dispatch id")
+               (assert-equal "e-1" (reality-engine-lsp::jstring completion "envelopeId" nil)
+                             "the commit carries the record's envelopeId")
+               (assert-equal "[0.5]"
+                             (reality-engine-lsp::json-stringify
+                              (reality-engine-lsp::jget (reality-engine-lsp::jget
+                                                         (reality-engine-lsp::jget (reality-engine-lsp::jget reply "completion") "signal") "source")
+                                                        "lastValue"))
+                             "the caller's values are committed, not the model's")))
+           (dolist (dispatch (list #'reality-engine-lsp::dispatch-ollama #'reality-engine-lsp::dispatch-openai))
+             ;; commitCompletion false, or an empty mapping id: delivered, nothing committed, as on C++.
+             (dolist (opt-out (list (reality-engine-lsp::obj "commitCompletion" reality-engine-lsp::+json-false+)
+                                    (reality-engine-lsp::obj "sourceMappingId" "")))
+               (let* ((body (reality-engine-lsp::obj "dispatchId" "dispatch-1" "sourceMappingId" "risk"
+                                                     "values" (vector "not-a-number")))
+                      (reply (progn (maphash (lambda (k v) (setf (gethash k body) v)) opt-out)
+                                    (funcall dispatch state body))))
+                 (assert-true (reality-engine-lsp::jbool reply "success" nil) "an opted-out dispatch is delivered")
+                 (assert-true (not (reality-engine-lsp::jbool reply "completionCommitted" t)) "an opted-out dispatch commits nothing")
+                 (assert-equal "null" (reality-engine-lsp::json-stringify (reality-engine-lsp::jget reply "completion"))
+                               "an opted-out dispatch has no completion")))
+             ;; values that are not an array (a string, JSON null) are not the caller's:
+             ;; the provider's content is read and committed, as on C++.
+             (dolist (not-an-array (list "0.5" nil))
+               (let* ((reply (funcall dispatch state (reality-engine-lsp::obj "dispatchId" "dispatch-1" "sourceMappingId" "risk"
+                                                                              "values" not-an-array)))
+                      (written (reality-engine-lsp::jget
+                                (reality-engine-lsp::jget (reality-engine-lsp::jget (reality-engine-lsp::jget reply "completion") "signal")
+                                                          "source")
+                                "lastValue")))
+                 (assert-true (reality-engine-lsp::jbool reply "success" nil) "a non-array values reads the content")
+                 (assert-true (plusp (length written)) "the provider's values are committed, not an empty set")))
+             ;; A refused commit fails the dispatch instead of reading as delivered.
+             (let ((ingest (fdefinition 'reality-engine-lsp::ingest-completion)))
+               (unwind-protect
+                    (progn
+                      (setf (fdefinition 'reality-engine-lsp::ingest-completion)
+                            (lambda (state body) (declare (ignore state body))
+                              (cons 422 (reality-engine-lsp::obj "error" "refused"))))
+                      (let ((reply (funcall dispatch state (reality-engine-lsp::obj "dispatchId" "dispatch-1" "sourceMappingId" "risk"
+                                                                                    "values" (vector 0.5)))))
+                        (assert-true (not (reality-engine-lsp::jbool reply "success" t)) "a refused commit fails the dispatch")
+                        (assert-equal "failed"
+                                      (reality-engine-lsp::jstring (reality-engine-lsp::lookup-dispatch-record state "dispatch-1") "status" nil)
+                                      "a refused commit marks the record failed")))
+                 (setf (fdefinition 'reality-engine-lsp::ingest-completion) ingest)))))
+      (setf (fdefinition 'reality-engine-lsp::http-request-json) original))
+    ;; A value string is parsed as a decimal, never read as Lisp.
+    (assert-equal :invalid (reality-engine-lsp::completion-scalar-number "#.(+ 40 2)") "no reader evaluation")
+    (assert-equal :invalid (reality-engine-lsp::completion-scalar-number "1/2") "no ratios")
+    (assert-equal :invalid (reality-engine-lsp::completion-scalar-number "#x10") "no reader syntax")
+    (assert-equal 0.01d0 (reality-engine-lsp::completion-scalar-number " 1E-2") "a decimal with an exponent")))
+
 ;; RealityEngine_LSP#179, #180): the OpenAI route defaults to the local LLM, the
 ;; key is optional, and nemotron-3-nano gets no text.format but the completion
 ;; contract in its instructions.
@@ -2443,6 +2537,7 @@ comparator names, and what a load does with any other\"."
   (test-json-list-is-a-file-catalog)
   (test-threshold-round-trip)
   (test-openai-route-local-default)
+  (test-in-pe-commit-caused-by)
   (test-engine-controls-sorted)
   (test-mqtt-client-keepalive-and-reconnect)
   (uiop:symbol-call '#:reality-engine-lsp.tests '#:test-clone-space)
