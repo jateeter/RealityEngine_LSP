@@ -2208,6 +2208,49 @@ the file; nothing read from inside it."
 ;; no dispatchId, so causedBy was null. The caller's values are taken when
 ;; given, as on C++, Rust and Go. The provider call is stubbed, so no model is
 ;; needed.
+(defvar *lsp-289-evaluated* nil
+  "Set only if a reader evaluated a #. form from a test string.")
+
+(defun test-external-numbers-never-evaluate ()
+  "No number parsed from outside the process is READ with *read-eval* on
+(RealityEngine_LSP#289): a #. string is refused, never evaluated, at every
+entry point, and plain decimals still parse."
+  (let ((payload "#.(setf reality-engine-lsp.tests::*lsp-289-evaluated* t)")
+        (rule-of (lambda (type pointer)
+                   (aref (reality-engine-lsp::mqtt-mapping-registry-rules
+                          (reality-engine-lsp::mqtt-mapping-registry-from-json
+                           (reality-engine-lsp::parse-json
+                            (format nil "{\"mappings\":[{\"id\":\"a\",\"topicFilter\":\"x\",\"region\":{\"offset\":0,\"length\":1},\"extract\":{\"type\":\"~a\"~@[,\"pointer\":\"~a\"~]}}]}"
+                                    type pointer))))
+                         0))))
+    (setf *lsp-289-evaluated* nil)
+    (assert-equal :invalid (reality-engine-lsp::decimal-string-number payload) "decimal-string-number refuses #.")
+    (assert-equal '(1.0d0) (reality-engine-lsp::parse-comma-values (format nil "1,~a" payload))
+                  "GET /api/governance/route values: #. refused (only the decimal survives)")
+    (assert-true (null *lsp-289-evaluated*) "governance values: the #. form was not evaluated")
+    (assert-equal '(1.0d0 2.5d0) (reality-engine-lsp::parse-comma-values "1, 2.5") "governance values still parse")
+    (dolist (case (list (list "raw" nil payload) (list "csv-float" nil payload)
+                        (list "json" "/v" (format nil "{\"v\":~s}" payload))))
+      (destructuring-bind (type pointer text) case
+        (multiple-value-bind (values err) (reality-engine-lsp::mqtt-extract (funcall rule-of type pointer) text)
+          (assert-true (and (null values) err) (format nil "MQTT ~a extract refuses #." type)))))
+    (multiple-value-bind (values err) (reality-engine-lsp::mqtt-extract (funcall rule-of "raw" nil) (format nil "0.25~%"))
+      (assert-true (and (null err) (equal values '(0.25d0))) "MQTT raw still reads a line-terminated decimal"))
+    (assert-true (handler-case (progn (reality-engine-lsp::parse-float payload) nil) (error () t))
+                 "CLI parse-float refuses #.")
+    (assert-equal 1.5d0 (reality-engine-lsp::parse-float "1.5") "CLI parse-float still parses")
+    (let ((read-eval-during-parse :unset))
+      ;; parse-json binds *read-eval* nil around YASON, which READs number tokens.
+      (let ((original (fdefinition 'yason:parse)))
+        (setf (fdefinition 'yason:parse)
+              (lambda (&rest args) (setf read-eval-during-parse *read-eval*) (apply original args)))
+        (unwind-protect
+             (assert-true (equalp (reality-engine-lsp::parse-json "[1.25, -3e2]") #(1.25d0 -300.0d0))
+                          "JSON numbers still parse")
+          (setf (fdefinition 'yason:parse) original)))
+      (assert-true (null read-eval-during-parse) "parse-json reads numbers with *read-eval* off"))
+    (assert-true (null *lsp-289-evaluated*) "no #. form was evaluated")))
+
 (defun test-in-pe-commit-caused-by ()
   (let* ((state (reality-engine-lsp::make-perception-state-from-config
                  :dimension 16 :reality-url "https://localhost:3299"
@@ -2538,6 +2581,7 @@ comparator names, and what a load does with any other\"."
   (test-threshold-round-trip)
   (test-openai-route-local-default)
   (test-in-pe-commit-caused-by)
+  (test-external-numbers-never-evaluate)
   (test-engine-controls-sorted)
   (test-mqtt-client-keepalive-and-reconnect)
   (uiop:symbol-call '#:reality-engine-lsp.tests '#:test-clone-space)

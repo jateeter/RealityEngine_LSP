@@ -194,3 +194,47 @@ source write stamps it as the source's causedBy (RealityEngine_CI#603).")
 (defvar *request-clock-parser* nil
   "A function from an RE-Clock header value to {instance, lamport}, or NIL;
 set by reality-service.lisp, which owns the header's grammar.")
+
+(defun decimal-string-p (text)
+  "TEXT is a plain decimal: [+-] digits [. digits] [e|E [+-] digits], with at
+least one digit before the exponent."
+  (let ((i 0) (n (length text)) (digits 0))
+    (flet ((peek () (and (< i n) (char text i)))
+           (run () (loop while (and (< i n) (digit-char-p (char text i))) do (incf i) (incf digits))))
+      (when (member (peek) '(#\+ #\-)) (incf i))
+      (run)
+      (when (eql (peek) #\.) (incf i) (run))
+      (when (zerop digits) (return-from decimal-string-p nil))
+      (when (member (peek) '(#\e #\E))
+        (incf i)
+        (when (member (peek) '(#\+ #\-)) (incf i))
+        (let ((start i))
+          (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
+          (when (= i start) (return-from decimal-string-p nil))))
+      (= i n))))
+
+(defun decimal-string-number (value)
+  "A number from VALUE, a string from outside the process, as C++'s strtod
+reads it (leading whitespace allowed, the rest a finite decimal), else :invalid.
+The string is checked character by character before the reader sees it, and the
+reader runs with *read-eval* off. Every number parsed from a request, a provider
+reply or an MQTT payload goes through here: READ on such a string evaluates
+\"#.(form)\" (RealityEngine_LSP#289)."
+  (let ((text (string-left-trim '(#\Space #\Tab #\Newline #\Return #\Page) value)))
+    (if (decimal-string-p text)
+        (handler-case
+            (let ((*read-eval* nil)
+                  (*read-base* 10)
+                  (*read-default-float-format* 'double-float))
+              (let ((parsed (read-from-string
+                             ;; The reader takes "5." as an integer and "1e3" as a float, as wanted;
+                             ;; an exponent on an integer needs the float format named.
+                             (substitute #\d #\E (substitute #\d #\e text)))))
+                (if (realp parsed) (coerce parsed 'double-float) :invalid)))
+          (error () :invalid))
+        :invalid)))
+
+(defun trimmed-decimal-number (value)
+  "DECIMAL-STRING-NUMBER of VALUE with surrounding whitespace dropped, as a
+comma-separated or line-terminated value carries it."
+  (decimal-string-number (string-right-trim '(#\Space #\Tab #\Newline #\Return #\Page) value)))

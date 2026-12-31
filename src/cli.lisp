@@ -30,9 +30,10 @@
     (vectorize nums)))
 
 (defun parse-float (s)
-  (with-standard-io-syntax
-    (let ((*read-default-float-format* 'double-float))
-      (read-from-string s))))
+  (let ((n (trimmed-decimal-number s)))
+    (when (eq n :invalid)
+      (error "~s is not a finite decimal" s))
+    n))
 
 (defun cli-get (base path)
   "HTTP GET base+path, return raw response string."
