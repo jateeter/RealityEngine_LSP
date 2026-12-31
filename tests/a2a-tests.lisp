@@ -189,7 +189,9 @@
               (cons "Authorization header" (reality-engine-lsp::obj "headers" (reality-engine-lsp::obj "Authorization" "Bearer leaked-header")))
               (cons "compact JWT string" (reality-engine-lsp::obj "dispatch" (reality-engine-lsp::obj "note" "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln")))
               (cons "Bearer string" (reality-engine-lsp::obj "dispatch" (reality-engine-lsp::obj "note" "Bearer leaked-value")))
-              (cons "sig=jwt; string" (reality-engine-lsp::obj "dispatch" (reality-engine-lsp::obj "note" "sig=jwt; jwt=\"abc\"")))))
+              (cons "sig=jwt; string" (reality-engine-lsp::obj "dispatch" (reality-engine-lsp::obj "note" "sig=jwt; jwt=\"abc\"")))
+              (cons "ASCII uppercase TOKEN" (reality-engine-lsp::obj "dispatch" (reality-engine-lsp::obj "TOKEN" "secret")))
+              (cons "ASCII uppercase SIG=JWT;" (reality-engine-lsp::obj "dispatch" (reality-engine-lsp::obj "note" "SIG=JWT; jwt=\"abc\"")))))
       (let* ((rpc (reality-engine-lsp::obj
                    "jsonrpc" "2.0" "id" "rpc-vx2" "method" "message/send"
                    "params" (reality-engine-lsp::obj
@@ -200,6 +202,47 @@
                                                     (cdr case-pair))))))
              (res (reality-engine-lsp::a2a-handle-rpc svc hdrs rpc)))
         (assert-equal 400 (car res) (format nil "V-X2 rejected 400: ~A" (car case-pair)))))
+    ;; CI#1270: ASCII-only case folding — non-ASCII Kelvin sign (U+212A) and
+    ;; Turkish dotted-I (U+0130) must NOT fold into forbidden ASCII keys/snippets.
+    (let* ((kelvin (code-char #x212A))
+           (dotted-i (code-char #x0130))
+           (non-ascii-cases
+             (list
+              (cons "Kelvin sign toKen"
+                    (reality-engine-lsp::obj
+                     "dispatch" (reality-engine-lsp::obj
+                                 "dispatchId" "d-vx2-kelvin-tok"
+                                 (format nil "to~Cen" kelvin) "not-a-credential")))
+              (cons "Kelvin sign Kty+d"
+                    (reality-engine-lsp::obj
+                     "dispatch" (reality-engine-lsp::obj
+                                 "dispatchId" "d-vx2-kelvin-jwk"
+                                 "jwk" (reality-engine-lsp::obj
+                                        (format nil "~Cty" kelvin) "OKP"
+                                        "d" "not-a-jwk"))))
+              (cons "Turkish dotted-I key and string"
+                    (reality-engine-lsp::obj
+                     "dispatch" (reality-engine-lsp::obj
+                                 "dispatchId" "d-vx2-turkish-i"
+                                 (format nil "author~Czation" dotted-i)
+                                 (format nil "s~Cg=jwt; note" dotted-i)))))))
+      (let ((idx 0))
+        (dolist (case-pair non-ascii-cases)
+          (incf idx)
+          (assert-true
+           (not (reality-engine-lsp::a2a-contains-forbidden-token-key-p (cdr case-pair)))
+           (format nil "V-X2 ASCII-only folding allows ~A" (car case-pair)))
+          (let* ((rpc (reality-engine-lsp::obj
+                       "jsonrpc" "2.0" "id" (format nil "rpc-vx2-u-~D" idx) "method" "message/send"
+                       "params" (reality-engine-lsp::obj
+                                 "message" (reality-engine-lsp::obj
+                                            "messageId" (format nil "m-vx2-u-~D" idx)
+                                            "contextId" (format nil "s-vx2-u-~D" idx)
+                                            "metadata" (reality-engine-lsp::obj
+                                                        reality-engine-lsp::+re-a2a-extension-uri+
+                                                        (cdr case-pair))))))
+                 (res (reality-engine-lsp::a2a-handle-rpc svc hdrs rpc)))
+            (assert-equal 200 (car res) (format nil "V-X2 ASCII-only folding returns 200 for ~A" (car case-pair)))))))
     (assert-true
      (not (reality-engine-lsp::a2a-contains-forbidden-token-key-p
            (reality-engine-lsp::obj
