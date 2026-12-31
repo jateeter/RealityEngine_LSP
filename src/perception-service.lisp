@@ -2364,6 +2364,13 @@ PEs: all engines must send or omit `format` identically for a model
          (family (if colon (subseq model 0 colon) model)))
     (not (member family *ollama-no-structured-output-models* :test #'string=))))
 
+(defun caller-values-p (body)
+  "BODY carries its own completion values: a JSON array. A Lisp string is a
+vector too, and JARRAY-P takes it for one, but C++ reads the caller's values
+only when they are an array and the reply's content otherwise (#916 review)."
+  (let ((values (jget body "values" :missing)))
+    (and (not (eq values :missing)) (not (stringp values)) (jarray-p values))))
+
 (defun committed-completion (state body)
   "Commit a provider completion through the completions path and return its
 reply body. `ingest-completion' answers the body on success and (status . body)
@@ -2409,7 +2416,7 @@ now fails the dispatch, as on C++ (RealityEngine_CI#916, LSP#213)."
                (content "")
                (values nil)
                (completion +json-null+))
-          (when (and mapping-id (not mapping))
+          (when (and mapping-id (plusp (length mapping-id)) (not mapping))
             (error "Unknown sourceMappingId \"~a\"" mapping-id))
           (when send-format
             (setf (jget payload "format") (completion-schema-for-mapping mapping)))
@@ -2425,7 +2432,7 @@ now fails the dispatch, as on C++ (RealityEngine_CI#916, LSP#213)."
           ;; The caller's values when given, as C++, Rust and Go take them;
           ;; else what the reply's content carries for the mapping.
           (when commit-p
-           (setf values (if (jarray-present-p body "values")
+           (setf values (if (caller-values-p body)
                            (validate-completion-values-array (jget body "values"))
                            (completion-values-from-content content mapping)))
            (setf completion (committed-completion
@@ -2547,7 +2554,7 @@ now fails the dispatch, as on C++ (RealityEngine_CI#916, LSP#213)."
                (content "")
                (values nil)
                (completion +json-null+))
-          (when (and mapping-id (not mapping))
+          (when (and mapping-id (plusp (length mapping-id)) (not mapping))
             (error "Unknown sourceMappingId \"~a\"" mapping-id))
           (setf payload (build-openai-payload record body model mapping))
           (setf response (http-request-json
@@ -2560,7 +2567,7 @@ now fails the dispatch, as on C++ (RealityEngine_CI#916, LSP#213)."
           ;; The caller's values when given, as C++, Rust and Go take them;
           ;; else what the reply's content carries for the mapping.
           (when commit-p
-           (setf values (if (jarray-present-p body "values")
+           (setf values (if (caller-values-p body)
                            (validate-completion-values-array (jget body "values"))
                            (completion-values-from-content content mapping)))
            (setf completion (committed-completion

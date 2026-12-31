@@ -2252,30 +2252,36 @@ the file; nothing read from inside it."
                                                          (reality-engine-lsp::jget (reality-engine-lsp::jget reply "completion") "signal") "source")
                                                         "lastValue"))
                              "the caller's values are committed, not the model's")))
-           ;; commitCompletion false: delivered, nothing committed, as on C++.
-           (let ((reply (reality-engine-lsp::dispatch-ollama
-                         state (reality-engine-lsp::obj "dispatchId" "dispatch-1" "sourceMappingId" "risk"
-                                                        "commitCompletion" reality-engine-lsp::+json-false+
-                                                        "values" (vector "not-a-number")))))
-             (assert-true (reality-engine-lsp::jbool reply "success" nil) "an opted-out dispatch is delivered")
-             (assert-true (not (reality-engine-lsp::jbool reply "completionCommitted" t)) "an opted-out dispatch commits nothing")
-             (assert-equal "null" (reality-engine-lsp::json-stringify (reality-engine-lsp::jget reply "completion"))
-                           "an opted-out dispatch has no completion"))
-           ;; A refused commit fails the dispatch instead of reading as delivered.
-           (let ((ingest (fdefinition 'reality-engine-lsp::ingest-completion)))
-             (unwind-protect
-                  (progn
-                    (setf (fdefinition 'reality-engine-lsp::ingest-completion)
-                          (lambda (state body) (declare (ignore state body))
-                            (cons 422 (reality-engine-lsp::obj "error" "refused"))))
-                    (let ((reply (reality-engine-lsp::dispatch-ollama
-                                  state (reality-engine-lsp::obj "dispatchId" "dispatch-1" "sourceMappingId" "risk"
-                                                                 "values" (vector 0.5)))))
-                      (assert-true (not (reality-engine-lsp::jbool reply "success" t)) "a refused commit fails the dispatch")
-                      (assert-equal "failed"
-                                    (reality-engine-lsp::jstring (reality-engine-lsp::lookup-dispatch-record state "dispatch-1") "status" nil)
-                                    "a refused commit marks the record failed")))
-               (setf (fdefinition 'reality-engine-lsp::ingest-completion) ingest))))
+           (dolist (dispatch (list #'reality-engine-lsp::dispatch-ollama #'reality-engine-lsp::dispatch-openai))
+             ;; commitCompletion false, or an empty mapping id: delivered, nothing committed, as on C++.
+             (dolist (opt-out (list (reality-engine-lsp::obj "commitCompletion" reality-engine-lsp::+json-false+)
+                                    (reality-engine-lsp::obj "sourceMappingId" "")))
+               (let* ((body (reality-engine-lsp::obj "dispatchId" "dispatch-1" "sourceMappingId" "risk"
+                                                     "values" (vector "not-a-number")))
+                      (reply (progn (maphash (lambda (k v) (setf (gethash k body) v)) opt-out)
+                                    (funcall dispatch state body))))
+                 (assert-true (reality-engine-lsp::jbool reply "success" nil) "an opted-out dispatch is delivered")
+                 (assert-true (not (reality-engine-lsp::jbool reply "completionCommitted" t)) "an opted-out dispatch commits nothing")
+                 (assert-equal "null" (reality-engine-lsp::json-stringify (reality-engine-lsp::jget reply "completion"))
+                               "an opted-out dispatch has no completion")))
+             ;; values that are not an array are not the caller's: the content is read, as on C++.
+             (let ((reply (funcall dispatch state (reality-engine-lsp::obj "dispatchId" "dispatch-1" "sourceMappingId" "risk"
+                                                                           "values" "0.5"))))
+               (assert-true (reality-engine-lsp::jbool reply "success" nil) "a string values reads the content"))
+             ;; A refused commit fails the dispatch instead of reading as delivered.
+             (let ((ingest (fdefinition 'reality-engine-lsp::ingest-completion)))
+               (unwind-protect
+                    (progn
+                      (setf (fdefinition 'reality-engine-lsp::ingest-completion)
+                            (lambda (state body) (declare (ignore state body))
+                              (cons 422 (reality-engine-lsp::obj "error" "refused"))))
+                      (let ((reply (funcall dispatch state (reality-engine-lsp::obj "dispatchId" "dispatch-1" "sourceMappingId" "risk"
+                                                                                    "values" (vector 0.5)))))
+                        (assert-true (not (reality-engine-lsp::jbool reply "success" t)) "a refused commit fails the dispatch")
+                        (assert-equal "failed"
+                                      (reality-engine-lsp::jstring (reality-engine-lsp::lookup-dispatch-record state "dispatch-1") "status" nil)
+                                      "a refused commit marks the record failed")))
+                 (setf (fdefinition 'reality-engine-lsp::ingest-completion) ingest)))))
       (setf (fdefinition 'reality-engine-lsp::http-request-json) original))
     ;; A value string is parsed as a decimal, never read as Lisp.
     (assert-equal :invalid (reality-engine-lsp::completion-scalar-number "#.(+ 40 2)") "no reader evaluation")
